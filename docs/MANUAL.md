@@ -10,7 +10,7 @@ It has two parts:
   history, also when the window is closed. There is no kernel driver.
 
 ## Install
-Unpack the zip, keep the files in one folder, run `orcawire.exe` and choose Install. Windows asks for permission.
+Run `OrcaWire-Setup.exe` and choose Install. Windows asks for permission.
 OrcaWire starts in Don't ask and blocks nothing until you block an app or change the mode.
 
 OrcaWire then opens in the notification area whenever someone signs in, so it can ask about new apps. Each

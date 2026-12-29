@@ -1,0 +1,16 @@
+[package]
+name = "orcawire-setup"
+version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+
+[dependencies]
+flate2 = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+flate2 = "1"
+winresource = "0.1"

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/service", "crates/app"]
+members = ["crates/proto", "crates/service", "crates/app", "crates/setup"]
+default-members = ["crates/proto", "crates/service", "crates/app"] # setup packs the finished programs: tools/dist.ps1
 exclude = ["vendor/gpui"]
 
 [workspace.package]
