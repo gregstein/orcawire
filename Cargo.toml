@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/service", "crates/app"]
+exclude = ["vendor/gpui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Med Amine Belbachir"]
+license-file = "LICENSE"
+repository = "https://github.com/gregstein/orcawire"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# GPUI 0.2.2 with changes marked "weir patch" or "OrcaWire", listed in vendor/gpui/CHANGES-ORCAWIRE.md. Its vsync thread skips hidden windows and slows
+# down without input, text that is too long ends in an ellipsis, and losing a screen shows no hidden window.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+
+# Day-to-day builds: optimised, but compiled in parallel and without LTO.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

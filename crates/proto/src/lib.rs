@@ -1,0 +1,358 @@
+//! Messages between the OrcaWire service and its interface: length-prefixed postcard frames.
+pub mod setup;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+
+pub const PIPE_NAME: &str = r"\\.\pipe\orcawire.v1";
+pub const PROTOCOL: u16 = 5;
+/// Upper bound for one frame, checked before allocating: the peer's length is not trusted.
+pub const MAX_FRAME: usize = 4 << 20;
+
+/// Stable for one database; an app is identified by its path, not its process id.
+pub type AppId = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Count traffic and block nothing except apps the user blocked.
+    Monitor,
+    /// Hold back apps without a rule and ask.
+    Ask,
+    /// Block everything except loopback.
+    BlockAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rule {
+    Unset,
+    Allow,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lifetime {
+    Always,
+    UntilRestart,
+    Minutes(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppInfo {
+    pub id: AppId,
+    pub path: String,
+    pub name: String,
+    /// Authenticode signer, only when the signature verified.
+    pub publisher: Option<String>,
+    pub rule: Rule,
+    /// When a temporary rule ends: a Unix time, or 0 for the next restart.
+    pub until: Option<i64>,
+    /// False until the file's signature has been looked at.
+    pub checked: bool,
+    pub first_seen: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bytes {
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tick {
+    pub unix_ms: i64,
+    pub total: Bytes,
+    /// Only apps that moved data during this tick.
+    pub apps: Vec<(AppId, Bytes)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Remote {
+    pub addr: IpAddr,
+    pub port: u16,
+    pub host: Option<String>,
+    /// ISO 3166-1 alpha-2, uppercase.
+    pub country: Option<[u8; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub id: u64,
+    pub app: AppInfo,
+    pub remote: Remote,
+    pub inbound: bool,
+    pub attempts: u32,
+    /// Name of the program that started it, when it was still running to be asked.
+    pub started_by: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dimension {
+    App,
+    Host,
+    Country,
+    /// Remote port, shown as a traffic type.
+    Port,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageRow {
+    /// App id, host name or address, two-letter country code, or port number.
+    pub key: String,
+    pub bytes: Bytes,
+    /// Who the traffic belongs to, most first. Empty when the row is an app itself.
+    pub apps: Vec<(AppId, Bytes)>,
+    /// Apps left out of `apps`.
+    pub more: u32,
+}
+
+pub type ProfileId = u32;
+
+/// A named set of rules with its own mode. The firewall switch is shared by all of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub name: String,
+}
+
+/// Where an app comes from: facts for the user to judge, never a verdict.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    pub file: FileFacts,
+    /// Its processes running now, newest first.
+    pub running: Vec<Running>,
+    /// Remembered starts, newest first, for programs that have already ended.
+    pub launches: Vec<Launch>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileFacts {
+    pub description: Option<String>,
+    pub company: Option<String>,
+    pub product: Option<String>,
+    pub version: Option<String>,
+    pub created: Option<i64>,
+    pub modified: Option<i64>,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Running {
+    pub pid: u32,
+    pub started: i64,
+    pub user: Option<String>,
+    /// Windows services inside the process: short name and display name.
+    pub services: Vec<(String, String)>,
+    /// Ports it accepts connections on; true for UDP.
+    pub listening: Vec<(u16, bool)>,
+    /// The program that started it, then the one that started that, and so on.
+    pub parents: Vec<Parent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Parent {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+    /// Set when this program has a page of its own.
+    pub app: Option<AppId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    pub at: i64,
+    pub parents: Vec<Parent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertKind {
+    FirstActivity,
+    /// The file at a known path changed its contents or signer.
+    AppChanged,
+    DnsChanged,
+    ProxyChanged,
+    NewDevice,
+    PlanThreshold,
+    Blocked,
+    ServiceProblem,
+    /// Another program tried to stop or change OrcaWire.
+    Tampering,
+    /// The user changed the switch, the mode or the profile. Kept so that a change nobody remembers can be looked up.
+    Switched,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alert {
+    pub id: i64,
+    pub at: i64,
+    pub kind: AlertKind,
+    pub app: Option<AppId>,
+    pub detail: String,
+    pub read: bool,
+}
+
+/// A connection OrcaWire dropped, with the reason, so no block is silent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlockedRow {
+    pub at: i64,
+    pub app: AppId,
+    pub remote: Remote,
+    pub reason: BlockReason,
+    pub count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockReason {
+    UserRule,
+    AwaitingAnswer,
+    BlockAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Device {
+    pub addr: IpAddr,
+    pub mac: [u8; 6],
+    pub name: Option<String>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// 0 turns the plan off.
+    pub limit: u64,
+    /// Day of the month the period starts, 1 to 28.
+    pub reset_day: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToService {
+    /// The only message the public pipe answers: start the window, or show the one that runs. `quiet` leaves it hidden.
+    Open { quiet: bool },
+    /// The user is closing the window, so it must not be opened again.
+    Leaving,
+    Hello { protocol: u16 },
+    SetMode(Mode),
+    SetRule { app: AppId, rule: Rule, lifetime: Lifetime },
+    /// Answers the prompt the user saw. Ignored if the app has changed since.
+    Answer { prompt: u64, rule: Rule, lifetime: Lifetime },
+    History { request: u32, from: i64, to: i64, buckets: u16, app: Option<AppId> },
+    Remotes { request: u32, app: AppId, from: i64, to: i64 },
+    Usage { request: u32, by: Dimension, from: i64, to: i64 },
+    Alerts { request: u32, before: Option<i64> },
+    MarkAlertsRead,
+    Blocked { request: u32 },
+    Devices { request: u32, scan: bool },
+    SetPlan(Plan),
+    /// Off removes every filter, blocks included. Rules and mode are kept for when it is on again.
+    SetFirewall(bool),
+    /// Off stops writing traffic history, blocked connections and first connections. Rules, requests and live figures go on.
+    SetRecording(bool),
+    /// Allows every app already seen that has a verified publisher and no rule.
+    AllowSeen,
+    /// Brings in its rules and its mode.
+    UseProfile(ProfileId),
+    /// Starts as a copy of the one in use, and is switched to. Names: 1 to 40 characters, no two alike.
+    AddProfile { name: String },
+    RenameProfile { id: ProfileId, name: String },
+    /// Refused for the one in use.
+    RemoveProfile(ProfileId),
+    Trace { request: u32, app: AppId },
+    ClearHistory,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToUi {
+    /// The answer to `Open`: the process that has the window now.
+    Opened { pid: u32 },
+    /// Bring the window to the front.
+    Show,
+    Welcome { protocol: u16, firewall: bool, mode: Mode, recording: bool, apps: Vec<AppInfo> },
+    Tick(Tick),
+    App(AppInfo),
+    ModeChanged(Mode),
+    Prompt(Prompt),
+    PromptClosed(u64),
+    History { request: u32, buckets: Vec<Bytes> },
+    Remotes { request: u32, rows: Vec<(Remote, Bytes)> },
+    FirewallChanged(bool),
+    RecordingChanged(bool),
+    Profiles { list: Vec<Profile>, current: ProfileId },
+    /// How many apps `AllowSeen` allowed.
+    SeenAllowed(u32),
+    Trace { request: u32, trace: Trace },
+    /// Sent as it happens, at most once a second for one app, address and port. `count` is what came
+    /// since the last one, so counts add up. A `Blocked` list already contains every `NewBlocked`
+    /// that came before it: replace what was added up with the list, then go on adding. While
+    /// recording is off these are still sent, but no list contains them. With very many addresses at
+    /// once, the rest are summed per app under one of them.
+    NewBlocked(BlockedRow),
+    Usage { request: u32, rows: Vec<UsageRow> },
+    Alerts { request: u32, rows: Vec<Alert> },
+    NewAlert(Alert),
+    Blocked { request: u32, rows: Vec<BlockedRow> },
+    Devices { request: u32, rows: Vec<Device> },
+    Plan { plan: Plan, used: u64 },
+    HistoryCleared,
+    Error(String),
+}
+
+pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {
+    let body = postcard::to_stdvec(msg).map_err(invalid)?;
+    if body.len() > MAX_FRAME {
+        return Err(invalid("frame too large"));
+    }
+    w.write_all(&(body.len() as u32).to_le_bytes())?;
+    w.write_all(&body)
+}
+
+pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_FRAME {
+        return Err(invalid("frame too large"));
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body)?;
+    postcard::from_bytes(&body).map_err(invalid)
+}
+
+fn invalid(e: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip() {
+        let msg = ToUi::Tick(Tick {
+            unix_ms: 1_700_000_000_000,
+            total: Bytes { down: 5_000_000_000, up: 12 },
+            apps: vec![(7, Bytes { down: 1, up: 2 })],
+        });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).unwrap();
+        write_frame(&mut buf, &ToUi::PromptClosed(9)).unwrap();
+        let mut r = &buf[..];
+        assert_eq!(read_frame::<ToUi>(&mut r).unwrap(), msg);
+        assert_eq!(read_frame::<ToUi>(&mut r).unwrap(), ToUi::PromptClosed(9));
+    }
+
+    #[test]
+    fn hostile_length_is_refused() {
+        let bytes = u32::MAX.to_le_bytes();
+        assert_eq!(read_frame::<ToUi>(&mut &bytes[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn truncated_frame_is_an_error() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &ToService::SetMode(Mode::Ask)).unwrap();
+        buf.pop();
+        assert!(read_frame::<ToService>(&mut &buf[..]).is_err());
+    }
+}
