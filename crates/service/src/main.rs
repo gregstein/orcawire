@@ -14,6 +14,7 @@ mod pipe;
 mod platform;
 mod store;
 mod trail;
+mod undo;
 mod watch;
 mod wfp;
 

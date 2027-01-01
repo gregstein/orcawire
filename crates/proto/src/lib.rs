@@ -303,6 +303,87 @@ pub struct Change {
     pub earlier: bool,
     /// `place` is a folder, and the row stands for `count` changes to files in it.
     pub many: bool,
+    /// The user had OrcaWire undo it, and it did not happen again since.
+    pub undone: bool,
+}
+
+/// What undoes a change. It follows from the row alone, so the window offers only what the service would do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    /// Delete the registry value that was added.
+    Value,
+    /// Write the number that was there before.
+    Number,
+    Certificate,
+    /// Turned off, not deleted: what a task holds can't always be written again.
+    Task,
+    /// A file in the startup folder of all users.
+    StartupFile,
+    ServiceOff,
+    /// Write the start type that was there before.
+    ServiceStart,
+    StartService,
+    StopService,
+    /// From here on the window does it, with no more rights than the user has.
+    Recycle,
+    MoveBack,
+    Restore,
+}
+
+impl Fix {
+    pub fn by_window(self) -> bool {
+        matches!(self, Self::Recycle | Self::MoveBack | Self::Restore)
+    }
+}
+
+/// How a service starts, in the words of its row, with the number Windows has for it.
+pub const SERVICE_STARTS: [(&str, u32); 3] = [("starts automatically", 2), ("starts when needed", 3), ("turned off", 4)];
+
+/// How a service started before and after, if that is all that changed and both can be set.
+pub fn service_starts(c: &Change) -> Option<(u32, u32)> {
+    let (before, after) = (c.before.as_deref()?, c.after.as_deref()?);
+    if before.starts_with("Driver") {
+        return None;
+    }
+    let all = || SERVICE_STARTS.iter();
+    all().flat_map(|b| all().map(move |a| (b, a))).find(|(b, a)| b.1 != a.1 && before.contains(b.0) && before.replacen(b.0, a.0, 1) == after).map(|(b, a)| (b.1, a.1))
+}
+
+impl Change {
+    /// `None` when it can't be undone, or not without guessing.
+    pub fn fix(&self) -> Option<Fix> {
+        if self.many || self.undone {
+            return None;
+        }
+        let (after, place) = (self.after.as_deref().unwrap_or_default(), self.place.to_lowercase());
+        let registry = place.starts_with(r"hklm\") || place.starts_with(r"hkcu\");
+        let number = |s: &Option<String>| s.as_ref().is_some_and(|s| s.parse::<u32>().is_ok());
+        Some(match (self.area, self.action) {
+            (Area::Registry, Action::Added) if place.contains(r"\systemcertificates\root\certificates\") => Fix::Certificate,
+            (Area::Registry | Area::Startup, Action::Added) if registry => Fix::Value,
+            (Area::Registry, Action::Changed) if registry && number(&self.before) && number(&self.after) => Fix::Number,
+            (Area::Startup, Action::Added) if place.starts_with(r"task scheduler\") => Fix::Task,
+            (Area::Startup, Action::Added) if place.contains(r"\appdata\roaming\") => Fix::Recycle,
+            (Area::Startup, Action::Added) => Fix::StartupFile,
+            (Area::Services, Action::Added) if !after.starts_with("Driver") && !after.contains("turned off") => Fix::ServiceOff,
+            (Area::Services, Action::Changed) if service_starts(self).is_some() => Fix::ServiceStart,
+            (Area::Services, Action::Stopped) => Fix::StartService,
+            (Area::Services, Action::Started) => Fix::StopService,
+            (Area::Files, Action::Added) => Fix::Recycle,
+            (Area::Files, Action::Renamed) if self.before.is_some() => Fix::MoveBack,
+            (Area::Files, Action::Recycled) => Fix::Restore,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum How {
+    Undo,
+    /// Takes the undoing back. Possible until the service stops.
+    Back,
+    /// The window did it itself (or took it back, if false). The service only keeps that in the row.
+    Done(bool),
 }
 
 /// What one program changed, over everything that is kept.
@@ -355,6 +436,8 @@ pub enum ToService {
     /// Newest first. `by` is the path of a program, and `before` the id of a change, for paging.
     Changes { request: u32, area: Option<Area>, by: Option<String>, before: Option<i64> },
     Changers { request: u32 },
+    /// Only the id: what to do comes from the service's own row.
+    Undo { change: i64, how: How },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -396,6 +479,8 @@ pub enum ToUi {
     Changed(Vec<Change>),
     Changes { request: u32, rows: Vec<Change> },
     Changers { request: u32, rows: Vec<Changer> },
+    /// The answer to `Undo`. `back` says that it can be taken back. The row itself comes with `Changed`.
+    Undone { change: i64, how: How, result: Result<Option<String>, String>, back: bool },
 }
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {
@@ -446,6 +531,46 @@ mod tests {
     fn numbers_of_areas_and_actions_match_their_order() {
         assert!(Area::ALL.iter().enumerate().all(|(i, a)| *a as usize == i));
         assert!(Action::ALL.iter().enumerate().all(|(i, a)| *a as usize == i));
+    }
+
+    #[test]
+    fn only_what_can_be_undone_safely_is_offered() {
+        use {Action::*, Area::*};
+        const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const START: &str = r"Microsoft\Windows\Start Menu\Programs\Startup\x.lnk";
+        let fix = |area, action, place: &str, before: Option<&str>, after: Option<&str>| Change {
+            id: 1, first: 0, last: 0, count: 1, area, action, what: "x".into(), place: place.into(), before: before.map(Into::into), after: after.map(Into::into),
+            actor: Actor::Unknown, earlier: false, many: false, undone: false,
+        };
+        let c = fix(Startup, Added, RUN, None, Some("x.exe"));
+        assert_eq!(c.fix(), Some(Fix::Value));
+        assert_eq!([Change { many: true, ..c.clone() }.fix(), Change { undone: true, ..c }.fix()], [None, None]);
+        let service = r"HKLM\SYSTEM\CurrentControlSet\Services\x";
+        for (area, action, place, before, after, want) in [
+            (Startup, Added, r"Task Scheduler\A\x", None, None, Some(Fix::Task)),
+            (Startup, Added, &*format!(r"C:\ProgramData\{START}"), None, None, Some(Fix::StartupFile)),
+            (Startup, Added, &*format!(r"C:\Users\a\AppData\Roaming\{START}"), None, None, Some(Fix::Recycle)),
+            (Startup, Removed, RUN, Some("x.exe"), None, None),
+            (Registry, Added, r"HKLM\SOFTWARE\Microsoft\SystemCertificates\ROOT\Certificates\AB", None, None, Some(Fix::Certificate)),
+            (Registry, Changed, r"HKLM\x", Some("1"), Some("0"), Some(Fix::Number)),
+            (Registry, Changed, r"HKLM\x", Some("a.exe"), Some("b.exe"), None),
+            (Registry, Changed, r"HKLM\x", None, Some("Its new value isn't shown"), None),
+            (Services, Added, service, None, Some("x.exe, starts automatically"), Some(Fix::ServiceOff)),
+            (Services, Added, service, None, Some("Driver, x.sys, starts when needed"), None),
+            (Services, Changed, service, Some("x.exe, starts automatically, runs as a"), Some("x.exe, turned off, runs as a"), Some(Fix::ServiceStart)),
+            (Services, Changed, service, Some("x.exe, starts automatically"), Some("y.exe, turned off"), None),
+            (Services, Changed, service, Some("Driver, x.sys, starts automatically"), Some("Driver, x.sys, turned off"), None),
+            (Services, Stopped, service, None, None, Some(Fix::StartService)),
+            (Files, Renamed, r"C:\b", None, None, None),
+            (Files, Renamed, r"C:\b", Some(r"C:\a"), None, Some(Fix::MoveBack)),
+            (Files, Removed, r"C:\b", None, None, None),
+            (Files, Changed, r"C:\b", None, None, None),
+            (Usb, Added, "x", None, None, None),
+            (Programs, Added, r"HKLM\x", None, None, None),
+        ] {
+            assert_eq!(fix(area, action, place, before, after).fix(), want, "{area:?} {action:?} {place} {after:?}");
+        }
+        assert_eq!(service_starts(&fix(Services, Changed, service, Some("x, starts automatically"), Some("x, turned off"))), Some((2, 4)));
     }
 
     #[test]

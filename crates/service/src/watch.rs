@@ -2,7 +2,7 @@
 //! and, by reading them again every few seconds, the settings, services, startup entries, devices and
 //! programs of Windows. Everything happens on the caller's thread, half a second apart.
 //!
-//! It only reads. Files are never opened, apart from the notes the Recycle Bin keeps, the definitions of
+//! It only reads; `undo` is what changes something. Files are never opened, apart from the notes the Recycle Bin keeps, the definitions of
 //! scheduled tasks and the hosts file.
 use crate::changes::*;
 use crate::engine::{Changes, Look};
@@ -73,6 +73,15 @@ impl Key {
         Self { key, root: true }
     }
 
+    /// Takes over a key that is open. It is closed with this.
+    pub fn owned(key: HKEY) -> Self {
+        Self { key, root: false }
+    }
+
+    pub fn raw(&self) -> HKEY {
+        self.key
+    }
+
     /// `Ok(None)` when there is no such key.
     fn open(root: HKEY, path: &str) -> Result<Option<Self>, WIN32_ERROR> {
         let mut key = HKEY::default();
@@ -89,7 +98,7 @@ impl Key {
     }
 
     /// Those called one of `only`, or all. `room` is how many bytes may still be kept.
-    fn values(&self, only: &[&str], room: &mut usize) -> Result<Vec<(String, u32, Vec<u8>)>, WIN32_ERROR> {
+    pub fn values(&self, only: &[&str], room: &mut usize) -> Result<Vec<(String, u32, Vec<u8>)>, WIN32_ERROR> {
         let (mut out, mut data) = (vec![], vec![0u8; 4_096]);
         let mut name = vec![0u16; 16_384];
         for i in 0..MAX_VALUES as u32 {
@@ -198,7 +207,7 @@ const FOR_PC: [Place; 25] = [
     place(ROOTS, 1, &["blob"]),
     place(r"SOFTWARE\Microsoft\Windows Script Host\Settings", 0, &[]),
 ];
-const ROOTS: &str = r"SOFTWARE\Microsoft\SystemCertificates\ROOT\Certificates";
+pub const ROOTS: &str = r"SOFTWARE\Microsoft\SystemCertificates\ROOT\Certificates";
 
 const FOR_USER: [Place; 7] = [
     place(r"Software\Microsoft\Windows\CurrentVersion\Policies", 3, &[]),
@@ -229,16 +238,11 @@ fn read_place(out: &mut Reading, root: &Key, name: &str, p: &Place, owner: Optio
             _ if p.path == ROOTS => "Trusted root certificate",
             v => v,
         };
-        let shown = match (kind, commands(area, &path, &value)) {
-            (1 | 2, Some(',')) => short(&full_text(&data).split(',').map(program_of).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(", ")),
-            (1 | 2, Some(_)) => program_of(&full_text(&data)),
-            _ => value_text(&value, kind, &data),
-        };
         let item = Item {
             area,
             what: short(what),
             place: path.clone(),
-            value: Some(shown),
+            value: Some(shown(area, &path, &value, kind, &data)),
             mark: mark(&[&kind.to_le_bytes()[..], &data].concat()),
             scope: scope.clone(),
             owner: owner.map(Into::into),
@@ -247,6 +251,15 @@ fn read_place(out: &mut Reading, root: &Key, name: &str, p: &Place, owner: Optio
         out.items.insert(format!("{}|{}|{}", owner.unwrap_or(PC), path.to_lowercase(), value.to_lowercase()), item);
     }
     out.scopes.insert(scope);
+}
+
+/// A value as its row shows it.
+pub fn shown(area: Area, path: &str, value: &str, kind: u32, data: &[u8]) -> String {
+    match (kind, commands(area, path, value)) {
+        (1 | 2, Some(',')) => short(&full_text(data).split(',').map(program_of).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(", ")),
+        (1 | 2, Some(_)) => program_of(&full_text(data)),
+        _ => value_text(value, kind, data),
+    }
 }
 
 /// Whether the value is a command, whose arguments are not kept, or several with this between them.
@@ -355,14 +368,19 @@ fn startup(user: Option<&User>) -> Option<Reading> {
             read_place(&mut out, &k, "HKCU", p, Some(&sid), Area::Startup);
         }
     }
-    const FOLDER: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
-    let data = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    startup_folder(&mut out, &data.join(FOLDER), None);
+    startup_folder(&mut out, &common_startup(), None);
     if let Some(u) = user {
         // As the user: a link put in its place must not show what the user may not see.
-        as_user(u, || startup_folder(&mut out, &u.home.join(r"AppData\Roaming").join(FOLDER), Some(&u.sid)));
+        as_user(u, || startup_folder(&mut out, &u.home.join(r"AppData\Roaming").join(STARTUP), Some(&u.sid)));
     }
     Some(out)
+}
+
+const STARTUP: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+
+/// The startup folder of everyone who uses the PC.
+pub fn common_startup() -> PathBuf {
+    std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from).join(STARTUP)
 }
 
 fn startup_folder(out: &mut Reading, path: &Path, owner: Option<&str>) {
@@ -467,7 +485,7 @@ fn tasks(cache: &mut TaskCache) -> Option<Reading> {
 
 // ---- Services ----
 
-const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+pub const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 fn services() -> Option<Reading> {
     let titles: HashMap<String, String> = list_services(SERVICE_STATE_ALL).ok()?.into_iter().map(|(_, (name, title))| (name.to_lowercase(), title)).collect();
@@ -659,13 +677,13 @@ fn on_usb(drive: &str) -> Option<bool> {
 
 // ---- The user at the PC, and their folders ----
 
-struct User {
-    sid: String,
+pub struct User {
+    pub sid: String,
     home: PathBuf,
-    token: Owned<HANDLE>,
+    pub token: Owned<HANDLE>,
 }
 
-fn user() -> Option<User> {
+pub fn user() -> Option<User> {
     // SAFETY: the token is closed once, by `Owned`.
     let token = unsafe {
         let mut t = Owned::new(HANDLE::default());
@@ -688,7 +706,7 @@ pub fn viewer() -> Option<String> {
 }
 
 /// Runs `f` with the rights of the user, who may have put a link where their folder was.
-fn as_user<T>(u: &User, f: impl FnOnce() -> T) -> Option<T> {
+pub fn as_user<T>(u: &User, f: impl FnOnce() -> T) -> Option<T> {
     struct Back;
     impl Drop for Back {
         fn drop(&mut self) {

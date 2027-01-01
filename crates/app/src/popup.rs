@@ -148,9 +148,31 @@ pub fn top_right([l, t, r, b]: Area, scale: f32, w: f32, h: f32) -> Area {
     [(right - u(w)).max(l), top, right, (top + (h * scale).ceil() as i32).min(b - u(16.)).max(top + 1)]
 }
 
+/// The same at the bottom right, and above `other` where they would overlap.
+pub fn bottom_right([l, t, r, b]: Area, scale: f32, w: f32, h: f32, other: Option<Area>) -> Area {
+    let u = |v: f32| (v * scale).round() as i32;
+    let (right, tall) = (r - u(16.), (h * scale).ceil() as i32);
+    let at = |bottom: i32| [(right - u(w)).max(l), (bottom - tall).max(t), right, bottom];
+    let to = at(b - u(16.));
+    match other {
+        Some(o) if o[0] < to[2] && o[2] > to[0] && o[1] < to[3] && o[3] > to[1] && o[1] - u(8.) - tall >= t => at(o[1] - u(8.)),
+        _ => to,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_sits_above_the_mini_graph() {
+        let screen = [0, 0, 1920, 1040];
+        assert_eq!(bottom_right(screen, 1., 380., 160., None), [1524, 864, 1904, 1024]);
+        assert_eq!(bottom_right(screen, 1., 380., 160., Some([1684, 952, 1904, 1024])), [1524, 784, 1904, 944]);
+        assert_eq!(bottom_right(screen, 1., 380., 160., Some([0, 0, 220, 72])), [1524, 864, 1904, 1024], "it is somewhere else");
+        assert_eq!(bottom_right(screen, 1., 380., 160., Some([1684, 20, 1904, 1024])), [1524, 864, 1904, 1024], "no room above");
+        assert!(within(bottom_right([0, 0, 1366, 728], 2., 380., 400., None), [0, 0, 1366, 728]));
+    }
 
     #[test]
     fn the_corner_holds_on_any_screen() {

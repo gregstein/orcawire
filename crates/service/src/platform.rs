@@ -137,6 +137,7 @@ pub fn parts(sink: &Sink) -> Result<Parts, String> {
         firewall: Box::new(Wfp { open: None, drops }),
         changes: Box::new(watch::Pc::new(ids.clone())),
         viewer: Box::new(watch::viewer),
+        undo: Box::new(crate::undo::Undo::default()),
         identify: Arc::new(Files(ids, origin)),
         geo: Box::new(Countries),
         probe: Box::new(alerts::SystemProbe::default()),

@@ -18,6 +18,7 @@ mod link;
 mod mini;
 mod model;
 mod motion;
+mod news;
 mod pages;
 mod popup;
 mod prefs;
@@ -32,6 +33,7 @@ mod time;
 mod traffic;
 mod tray;
 mod ui;
+mod undo;
 mod usage;
 mod views;
 mod wave;
@@ -89,6 +91,8 @@ pub enum Undo {
     Rule(AppId, Rule),
     /// Turns the firewall on again.
     Firewall,
+    /// Takes back the last change that was undone.
+    Change,
 }
 
 /// Request numbers. A reply that matches none of them belongs to a view already left.
@@ -169,6 +173,8 @@ pub struct OrcaWire {
     pub inside: bool,
     pub sort: Sort,
     pub over_list: bool,
+    pub undoing: undo::Undoing,
+    pub news: news::News,
     pub selected: Option<AppId>,
     pub menu: Option<AppId>,
     /// The rule the user asked for last, until the service confirms it, and the lines under rules just confirmed.
@@ -249,7 +255,7 @@ impl OrcaWire {
         let mut w = Self {
             model: Model::default(), frozen: None, demo, page: Page::Traffic, clicked: None, service: Service::Connecting, old: false, newer: false, outcome: None, firewall: true, mode: Mode::Monitor, switched: None, recording: true, tracking: true, profiles: vec![], profile: 0,
             prompts: vec![], at: 0, front: None, answered: None, told: None, lifetime: Lifetime::Always, alert: None, no_alert: false, pressed: None, mini: None, notice: None, notices: 0, problem: None,
-            range: Range::Live, past: None, span: None, span_rows: vec![], hover: None, drag: None, inside: false, sort: prefs.sort, over_list: false, selected: None, menu: None, asked_rule: None, lines: Default::default(), detail: None,
+            range: Range::Live, past: None, span: None, span_rows: vec![], hover: None, drag: None, inside: false, sort: prefs.sort, over_list: false, undoing: Default::default(), news: Default::default(), selected: None, menu: None, asked_rule: None, lines: Default::default(), detail: None,
             by: Dimension::App, days: 1, asked: (0, 0), usage: None, risen: motion::Value::new(1.), rising: false, filter: cx.new(|cx| input::TextInput::new(cx, "Find an app").max_len(80)), exporting: false, alerts: vec![], blocked: vec![], log: Default::default(), theft: Default::default(), devices: None, scanning: None, plan: Default::default(), asking: None, field: cx.new(|cx| input::TextInput::new(cx, "")), wrong: None, settings_at: Default::default(), setup_at: Default::default(), devices_at: Default::default(), scan_from: 0, section: Default::default(), picking: false, appearance, prefs, keeping: None,
             search: cx.new(|cx| input::TextInput::new(cx, "Find an app").max_len(80)), list: Default::default(),
             root: root.clone(), list_focus: cx.focus_handle().tab_index(0).tab_stop(true), menu_focus: cx.focus_handle(), rule_focus: cx.focus_handle().tab_index(0).tab_stop(true), alert_focus: cx.focus_handle(), keys: false, alert_keys: false,
@@ -269,6 +275,7 @@ impl OrcaWire {
         cx.observe_self(|w, cx| {
             w.sync_alert(cx);
             w.sync_mini(cx);
+            w.sync_news(cx);
         }).detach();
         cx.notify();
         cx.subscribe(&w.search, |_, _, _: &input::InputEvent, cx| cx.notify()).detach();
@@ -363,7 +370,7 @@ impl OrcaWire {
             "log" => self.open(Page::Log, cx),
             "devices" => self.open(Page::Devices, cx),
             "theft" => self.open(Page::Theft, cx),
-            "theft-programs" | "theft-program" | "theft-open" | "theft-empty" | "theft-off" | "theft-files" => {
+            "theft-programs" | "theft-program" | "theft-open" | "theft-empty" | "theft-off" | "theft-files" | "theft-undo" | "theft-news" => {
                 self.open(Page::Theft, cx);
                 let first = model::demo_changers(now()).remove(0);
                 match name {
@@ -372,6 +379,18 @@ impl OrcaWire {
                     "theft-files" => self.turn_to(theft::Tab::In(Area::Files), None, cx),
                     "theft-open" => self.theft.open_first(),
                     "theft-empty" => self.theft.set(vec![]),
+                    "theft-undo" => if let Some(c) = model::demo_changes(now()).iter().find(|c| c.what == "Kiln Updater") {
+                        self.theft.show(Some(c.id));
+                        self.undo_change(c, cx);
+                    },
+                    "theft-news" => {
+                        self.prefs.news = true;
+                        let mut all = model::demo_changes(now());
+                        all.iter_mut().for_each(|c| c.id += 100);
+                        let wanted = ["Kiln Daily", "EnableLUA", "Kiln Update Service", "Kiln Updater", "Old notes.txt", "Budget.xlsx"];
+                        let rows: Vec<_> = wanted.iter().filter_map(|w| all.iter().find(|c| c.what == *w && c.action != Action::Stopped).cloned()).collect();
+                        self.news.show(rows);
+                    }
                     _ => self.set_tracking(false, cx),
                 }
             }
@@ -469,6 +488,8 @@ impl OrcaWire {
         self.front_changed();
         self.answered = None;
         (self.scanning, self.asked_rule) = (None, None);
+        self.undoing.stop();
+        self.news.clear();
         self.menu = None;
         self.show_tray();
         self.tick_mini(cx);
@@ -525,7 +546,9 @@ impl OrcaWire {
             }
             ToUi::RecordingChanged(on) => self.recording = on,
             ToUi::TrackingChanged(on) => self.tracking = on,
+            ToUi::Undone { change, how, result, back } => self.undone(change, how, result, back, cx),
             ToUi::Changed(rows) => {
+                self.tell_news(&rows, cx);
                 self.theft_news(rows, cx);
                 if self.page != Page::Theft { return }
             }
@@ -809,6 +832,7 @@ impl OrcaWire {
                 self.set_firewall(true, cx);
                 return;
             }
+            Some(Undo::Change) => return self.redo_change(cx),
             None => return,
         };
         self.asked_rule = Some((app, rule));

@@ -10,6 +10,7 @@ const SECONDS: usize = 60;
 
 pub struct Open {
     window: AnyWindowHandle,
+    pub h: isize,
     view: Entity<Mini>,
 }
 
@@ -179,7 +180,7 @@ fn open(me: WeakEntity<OrcaWire>, at: Option<(i32, i32)>, cx: &mut App) {
         return;
     };
     let h = view.read(cx).h;
-    let _ = me.update(cx, |w, _| w.mini = Some(Open { window: window.into(), view }));
+    let _ = me.update(cx, |w, _| w.mini = Some(Open { window: window.into(), h, view }));
     cx.spawn(async move |_| {
         let area = popup::work_area(tray::main());
         let start = at.unwrap_or((area[0], area[1]));

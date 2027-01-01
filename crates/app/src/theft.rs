@@ -1,6 +1,6 @@
 //! Anti-theft: what changed on this PC, when, and which program did it where Windows says so. It reports and
 //! judges nothing, like the log.
-use crate::{assets::icon, glide, pages::step, theme::Theme, time, ui::*, OrcaWire, Page};
+use crate::{assets::icon, glide, pages::step, news::label_of, theme::Theme, time, ui::*, undo::{label, offer}, OrcaWire, Page};
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window};
 use orcawire_proto::*;
 use std::time::{Duration, Instant};
@@ -51,7 +51,7 @@ impl Tab {
     }
 }
 
-fn glyph(a: Area) -> &'static str {
+pub fn glyph(a: Area) -> &'static str {
     match a {
         Area::Files => "folder-open",
         Area::Registry => "gear",
@@ -105,8 +105,9 @@ pub fn title(c: &Change) -> String {
 }
 
 /// What is known besides, on one line.
-fn line(c: &Change) -> String {
+pub fn line(c: &Change) -> String {
     let mut out = String::new();
+    if c.undone { out += "Undone. " }
     if c.earlier { out += "While OrcaWire wasn't watching. " }
     out += &match (&c.before, &c.after) {
         _ if c.area == Area::Files && c.action == Action::Renamed => c.place.clone(),
@@ -295,6 +296,11 @@ impl View {
         self.open = self.rows.iter().find(|c| matches!(c.actor, Actor::Program { .. })).map(|c| c.id);
     }
 
+    /// Opens this one once it is there.
+    pub fn show(&mut self, id: Option<i64>) {
+        self.open = id;
+    }
+
     pub fn close(&mut self) -> bool {
         self.open.take().is_some()
     }
@@ -383,6 +389,7 @@ impl OrcaWire {
                 row(t).id(("change", i)).cursor_pointer().when(open, |d| d.bg(t.hover)).hover(move |s| s.bg(t.hover)).active(move |s| s.bg(t.pressed)).when(here, |d| marked(d, t))
                     .child(lead(icon(if c.action == Action::Missed { "warning" } else { glyph(c.area) }, 18., t.text))).child(small(t, time::clock(c.first, off)).w(px(40.)).flex_none())
                     .child(div().flex_1().min_w_0().child(strong(title(c)).truncate()).child(small(t, line(c)).truncate()))
+                    .children(offer(c).filter(|_| at_hand(c)).map(|f| self.undo_button(("undo-row", i), c.clone(), label_of(f, self.undoing.busy(id)), t, cx)))
                     .when(v.by.is_none(), |d| d.child(div().w(px(WHO)).flex_none().truncate().text_color(if matches!(c.actor, Actor::Program { .. }) { t.text } else { t.muted }).child(who(c))))
                     .on_click(cx.listener(move |w, _, _, cx| {
                         w.theft.at = Some(i);
@@ -414,6 +421,11 @@ impl OrcaWire {
         let app = match &c.actor { Actor::Program { path, .. } => self.model.apps.values().find(|a| a.info.path.eq_ignore_ascii_case(path)).map(|a| a.info.id), _ => None };
         Some(div().id("change-details").flex_none().max_h(px(280.)).overflow_y_scroll().px(px(PAD)).py(px(12.)).flex().flex_col().gap(px(6.)).bg(t.plot).border_t_1().border_color(t.edge)
             .child(div().flex().items_center().gap(px(8.)).child(strong(title(c)).flex_1().min_w_0())
+                .children(offer(c).map(|f| {
+                    let (c, busy) = (c.clone(), self.undoing.busy(c.id));
+                    filled("undo-change", if busy { "One moment" } else { label(&c, f, false) }, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.undo_change(&c, cx)))
+                }))
+                .when(c.area == Area::Programs && c.action == Action::Added, |d| d.child(button("installed", "Open Installed apps", t.text, self.keys, t).on_click(cx.listener(|w, _, _, cx| w.open_installed_apps(cx)))))
                 .children(app.map(|id| button("its-app", "Its traffic", t.text, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.open_app(id, cx)))))
                 .children(by.map(|by| button("its-changes", "All its changes", t.text, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.turn_to(Tab::Processes, Some(by.clone()), cx)))))
                 .child(button("copy-change", "Copy", t.text, self.keys, t).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))))
@@ -477,12 +489,18 @@ impl OrcaWire {
     }
 }
 
+/// Worth a button on the row itself. Files and services that start and stop are too many, so theirs is with the details.
+fn at_hand(c: &Change) -> bool {
+    c.area != Area::Files && !matches!(c.action, Action::Started | Action::Stopped)
+}
+
 fn marked(d: gpui::Stateful<Div>, t: Theme) -> gpui::Stateful<Div> {
     d.relative().bg(t.hover).child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(t.accent))
 }
 
 fn details(c: &Change, now: i64, off: i64) -> Vec<(&'static str, String)> {
     let mut out = vec![("When", when(c, now, off))];
+    if c.undone { out.push(("State", "Undone with OrcaWire.".into())) }
     if !c.place.is_empty() { out.push((if c.area == Area::Usb { "Device" } else { "Where" }, c.place.clone())) }
     if let Some(b) = &c.before { out.push(("Before", said(b).into())) }
     if let Some(a) = &c.after { out.push((if c.before.is_some() { "Now" } else { "Details" }, said(a).into())) }

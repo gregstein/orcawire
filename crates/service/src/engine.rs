@@ -142,6 +142,18 @@ pub trait Changes: Send {
     fn look(&mut self) -> Look;
 }
 
+/// Undoes a change, or takes that back; see `undo::Undo`. Called on a thread of its own, and may take a while.
+pub trait Undoer: Send {
+    fn run(&mut self, row: &ChangeRow, how: How) -> Result<Undone, String>;
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Undone {
+    /// It can be taken back.
+    pub back: bool,
+    pub note: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Look {
     pub seen: Vec<Seen>,
@@ -158,6 +170,7 @@ pub struct Parts {
     pub changes: Box<dyn Changes>,
     /// The SID of the user at the PC, who may see what changed in their own folders. Called on the engine loop.
     pub viewer: Box<dyn Fn() -> Option<String> + Send>,
+    pub undo: Box<dyn Undoer>,
 }
 
 // ---- Inputs ----
@@ -177,6 +190,7 @@ pub enum Input {
     Traced { client: u64, request: u32, trace: Option<Trace> },
     PlanUsed { from: i64, used: u64 },
     Changes(Look),
+    Undone { client: u64, row: ChangeRow, how: How, result: Result<Undone, String> },
     Problem(String),
     /// Another program tried to stop or change OrcaWire.
     Tamper(String),
@@ -273,6 +287,12 @@ struct Live {
     sent: Option<Duration>,
 }
 
+struct UndoJob {
+    client: u64,
+    row: ChangeRow,
+    how: How,
+}
+
 struct TraceJob {
     client: u64,
     request: u32,
@@ -295,6 +315,8 @@ enum Db {
     Batch(Batch, i64),
     Query(Arc<Outbox>, Query, i64),
     PlanUsed(i64),
+    /// Has it done if the change is there and the user may see it.
+    Undo { client: u64, out: Arc<Outbox>, change: i64, how: How, viewer: Option<String> },
     Clear(Arc<Outbox>),
     Stop,
 }
@@ -325,6 +347,7 @@ struct Out {
     traces: SyncSender<TraceJob>,
     firewall: Arc<PolicySlot>,
     changes: SyncSender<Order>,
+    undo: SyncSender<UndoJob>,
 }
 
 struct Client {
@@ -387,6 +410,8 @@ pub struct Engine {
     ledger: Ledger,
     /// Changes not written yet, by id. Bounded, as the ledger limits how many a minute may bring.
     changes: BTreeMap<i64, ChangeRow>,
+    /// The newest change there was when history was last deleted.
+    cleared: i64,
     seconds: Vec<(i64, AppId, Bytes)>,
     remotes: HashMap<(i64, AppId, IpAddr, u16), RemoteTotals>,
     remotes_other: HashMap<(i64, AppId, Option<[u8; 2]>), Bytes>,
@@ -441,6 +466,7 @@ impl Engine {
             tracking: l.tracking,
             ledger: Ledger::new(l.last_change),
             changes: BTreeMap::new(),
+            cleared: 0,
             seconds: vec![],
             remotes: HashMap::new(),
             remotes_other: HashMap::new(),
@@ -544,6 +570,7 @@ impl Engine {
                     self.writes.extend(l.known.into_iter().map(|(k, v)| Write::Known(k, v)));
                 }
             }
+            Input::Undone { client, row, how, result } => self.undone(client, row, how, result),
             Input::Problem(p) => self.problem(p, now),
             Input::Tamper(p) => self.alert(AlertKind::Tampering, None, p, now),
             Input::Show => self.broadcast(&ToUi::Show),
@@ -1529,6 +1556,7 @@ impl Engine {
                 self.remotes.clear();
                 self.remotes_other.clear();
                 self.blocked.clear();
+                self.cleared = self.ledger.last();
                 self.ledger.clear();
                 self.changes.clear();
                 if self.out.db.try_send(Db::Clear(out.clone())).is_err() {
@@ -1551,6 +1579,19 @@ impl Engine {
             ToService::Changers { request } => {
                 self.tell_changes(now);
                 Query::Changers { request, viewer: (self.viewer)() }
+            }
+            ToService::Undo { change, how } => {
+                self.tell_changes(now);
+                let viewer = (self.viewer)();
+                // Nobody waits for more than a few at a time, and whoever does can press again.
+                let taken = match self.changes.get(&change) {
+                    Some(r) if r.shown_to(viewer.as_deref()) => self.out.undo.try_send(UndoJob { client, row: r.clone(), how }).is_ok(),
+                    _ => self.out.db.try_send(Db::Undo { client, out: out.clone(), change, how, viewer }).is_ok(),
+                };
+                if !taken {
+                    out.push(&not_undone(change, how, BUSY));
+                }
+                return;
             }
         };
         // Answers include the last seconds, but a client cannot force more than one write a second.
@@ -1614,6 +1655,22 @@ impl Engine {
             }
         }
         self.changes.extend(rows.into_iter().map(|r| (r.change.id, r)));
+    }
+
+    fn undone(&mut self, client: u64, mut row: ChangeRow, how: How, result: Result<Undone, String>) {
+        let id = row.change.id;
+        if result.is_ok() && id > self.cleared {
+            let undone = matches!(how, How::Undo | How::Done(true));
+            // It may have grown meanwhile.
+            row = self.ledger.mark(id, undone).or_else(|| self.changes.get(&id).cloned()).unwrap_or(row);
+            row.change.undone = undone;
+            self.broadcast(&ToUi::Changed(vec![row.change.clone()]));
+            self.changes.insert(id, row);
+        }
+        self.reply(client, &match result {
+            Ok(u) => ToUi::Undone { change: id, how, result: Ok(u.note), back: u.back },
+            Err(e) => not_undone(id, how, &e),
+        });
     }
 
     // ---- Database ----
@@ -1767,13 +1824,14 @@ pub struct Config {
 /// Starts every thread. Stop it with `Sink::stop`, then join the handle, which returns after the
 /// last flush and after the filters are gone.
 pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> JoinHandle<()> {
-    let Parts { capture, firewall, identify, geo, probe, changes, viewer } = parts;
+    let Parts { capture, firewall, identify, geo, probe, changes, viewer, undo } = parts;
     let slot = Arc::new(PolicySlot::default());
     let (db_tx, db_rx) = mpsc::sync_channel(256);
     let (check_tx, check_rx) = mpsc::sync_channel(1_024);
     let (scan_tx, scan_rx) = mpsc::sync_channel(4);
     let (trace_tx, trace_rx) = mpsc::sync_channel(8);
     let (order_tx, order_rx) = mpsc::sync_channel(64);
+    let (undo_tx, undo_rx) = mpsc::sync_channel(8);
     let beat = Arc::new(AtomicU64::new(0));
 
     thread("engine", move || {
@@ -1787,7 +1845,7 @@ pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> Join
             loaded.firewall = true;
             loaded.profiles.iter_mut().filter(|p| p.profile.id == loaded.current).for_each(|p| p.mode = Mode::Monitor);
         }
-        let db = { let s = sink.clone(); thread("database", move || database(store, db_rx, s)) };
+        let db = { let (s, u) = (sink.clone(), undo_tx.clone()); thread("database", move || database(store, db_rx, u, s)) };
         let fw = { let (s, slot) = (sink.clone(), slot.clone()); thread("firewall", move || run_firewall(firewall, &slot, s)) };
         let check_rx = Arc::new(Mutex::new(check_rx));
         for _ in 0..2 {
@@ -1798,9 +1856,10 @@ pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> Join
         let cap = { let s = sink.clone(); thread("capture", move || run_capture(capture, s)) };
         { let s = sink.clone(); thread("network", move || run_probe(probe, scan_rx, s)); }
         let pc = { let s = sink.clone(); thread("changes", move || run_changes(changes, order_rx, s)) };
+        { let s = sink.clone(); thread("undo", move || run_undo(undo, undo_rx, s)); }
         watchdog(Arc::downgrade(&beat), TICK, STALL_LIMIT, cfg.on_stall);
 
-        let out = Out { db: db_tx, checks: check_tx, scans: scan_tx, traces: trace_tx, firewall: slot, changes: order_tx };
+        let out = Out { db: db_tx, checks: check_tx, scans: scan_tx, traces: trace_tx, firewall: slot, changes: order_tx, undo: undo_tx };
         let mut e = Engine::new(loaded, cfg.env, out, geo, viewer, now());
         if cfg.start_in_monitor {
             e.keep();
@@ -2002,6 +2061,21 @@ fn run_traces(id: &dyn Identify, rx: Receiver<TraceJob>, sink: Sink) {
     }
 }
 
+const BUSY: &str = "OrcaWire is still busy with another one. Try again.";
+
+fn not_undone(change: i64, how: How, why: &str) -> ToUi {
+    ToUi::Undone { change, how, result: Err(why.into()), back: false }
+}
+
+fn run_undo(mut undo: Box<dyn Undoer>, rx: Receiver<UndoJob>, sink: Sink) {
+    for UndoJob { client, row, how } in rx {
+        let result = catch_unwind(AssertUnwindSafe(|| undo.run(&row, how))).unwrap_or_else(|_| Err("OrcaWire couldn't do it because of an error.".into()));
+        if !sink.send(Input::Undone { client, row, how, result }) {
+            return;
+        }
+    }
+}
+
 fn check_file(id: &dyn Identify, path: &str, known: Option<Stamp>) -> Checked {
     // "System" and the like are not files.
     if !path.contains('\\') {
@@ -2027,7 +2101,7 @@ fn check_file(id: &dyn Identify, path: &str, known: Option<Stamp>) -> Checked {
     }
 }
 
-fn database(mut store: Store, rx: Receiver<Db>, sink: Sink) {
+fn database(mut store: Store, rx: Receiver<Db>, undo: SyncSender<UndoJob>, sink: Sink) {
     let mut unsaved: Vec<Write> = vec![];
     let report = |e: rusqlite::Error| {
         // Never wait for the engine here: it may be waiting for this thread to finish.
@@ -2048,6 +2122,15 @@ fn database(mut store: Store, rx: Receiver<Db>, sink: Sink) {
                     let _ = sink.tx.try_send(Input::PlanUsed { from, used });
                 }
             }
+            Db::Undo { client, out, change, how, viewer } => match store.change(change) {
+                Ok(Some(row)) if row.shown_to(viewer.as_deref()) => {
+                    if undo.try_send(UndoJob { client, row, how }).is_err() {
+                        out.push(&not_undone(change, how, BUSY));
+                    }
+                }
+                Ok(_) => out.push(&not_undone(change, how, "This change isn't in the list any more.")),
+                Err(e) => out.push(&ToUi::Error(format!("History could not be read. Try again. ({e})"))),
+            },
             Db::Clear(out) => {
                 out.push(&match store.clear() {
                     Ok(()) => ToUi::HistoryCleared,
@@ -2177,6 +2260,7 @@ mod tests {
         checks: Receiver<Check>,
         traces: Receiver<TraceJob>,
         orders: Receiver<Order>,
+        undos: Receiver<UndoJob>,
         ui: Arc<Outbox>,
         /// What was written, for `saved`.
         disk: Store,
@@ -2187,11 +2271,11 @@ mod tests {
     impl Rig {
         fn new(l: Loaded) -> Self {
             let ((db, dbr), (checks, cr), (scans, _), (traces, tr)) = (mpsc::sync_channel(256), mpsc::sync_channel(64), mpsc::sync_channel(1), mpsc::sync_channel(2));
-            let (changes, orders) = mpsc::sync_channel(8);
-            let out = Out { db, checks, scans, traces, firewall: Arc::default(), changes };
+            let ((changes, orders), (undo, undos)) = (mpsc::sync_channel(8), mpsc::sync_channel(1));
+            let out = Out { db, checks, scans, traces, firewall: Arc::default(), changes, undo };
             let env = Env { boot: 5, utc_offset: || 0 };
             let e = Engine::new(l, env, out, Box::new(NoGeo), Box::new(|| Some("anna".into())), Now { unix_ms: T0 * 1_000, mono: Duration::ZERO });
-            let mut r = Self { e, db: dbr, checks: cr, traces: tr, orders, ui: Outbox::new(1), disk: Store::open(std::path::Path::new(":memory:")).unwrap(), t: 0, clock_shift: 0 };
+            let mut r = Self { e, db: dbr, checks: cr, traces: tr, orders, undos, ui: Outbox::new(1), disk: Store::open(std::path::Path::new(":memory:")).unwrap(), t: 0, clock_shift: 0 };
             r.input(Input::Connected(r.ui.clone()));
             r.say(ToService::Hello { protocol: PROTOCOL });
             r
@@ -3334,6 +3418,61 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// Breaks down on a change called "break".
+    struct FakeUndo;
+    impl Undoer for FakeUndo {
+        fn run(&mut self, row: &ChangeRow, how: How) -> Result<Undone, String> {
+            assert!(row.change.what != "break");
+            Ok(Undone { back: how == How::Undo, note: None })
+        }
+    }
+
+    #[test]
+    fn undoing_survives_a_breakdown() {
+        let ((sink, rx), (jobs, job_rx)) = (channel(), mpsc::sync_channel(4));
+        let worker = std::thread::spawn(move || run_undo(Box::new(FakeUndo), job_rx, sink));
+        let mut l = Ledger::new(0);
+        ["break", "a"].iter().for_each(|w| l.add(usb(T0, w)));
+        for (row, well) in l.take(T0).into_iter().zip([false, true]) {
+            jobs.send(UndoJob { client: 1, row, how: How::Undo }).unwrap();
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Input::Undone { result, .. }) if result.is_ok() == well));
+        }
+        drop(jobs);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn undoing_goes_by_the_services_own_row_and_is_kept() {
+        let mut r = Rig::new(Loaded::default());
+        let bens = Seen { owner: Some("ben".into()), ..usb(T0, "ben's") };
+        r.input(Input::Changes(Look { seen: vec![usb(T0, "a"), bens], known: vec![] }));
+        r.pass(1);
+        r.heard();
+        let undo = |r: &mut Rig, change, how| r.say(ToService::Undo { change, how });
+        let well = |r: &mut Rig, job: UndoJob, back| r.input(Input::Undone { client: 1, row: job.row, how: job.how, result: Ok(Undone { back, note: None }) });
+        undo(&mut r, 1, How::Undo); // Not in the database yet.
+        undo(&mut r, 1, How::Undo); // No room for a second one.
+        assert!(matches!(&r.heard()[..], [ToUi::Undone { change: 1, result: Err(_), .. }]));
+        let job = r.undos.try_recv().unwrap();
+        well(&mut r, job, true);
+        let h = r.heard();
+        assert!(changed(&h)[0].undone && h.contains(&ToUi::Undone { change: 1, how: How::Undo, result: Ok(None), back: true }));
+        r.input(Input::Changes(Look { seen: vec![usb(T0 + 2, "a")], known: vec![] }));
+        r.pass(1);
+        let again = changed(&r.heard()).remove(0);
+        assert_eq!((again.id, again.count, again.undone), (1, 2, false), "it happened again, so it can be undone again");
+        undo(&mut r, 2, How::Undo);
+        assert!(r.undos.try_recv().is_err(), "ben's is not anna's to undo");
+        let asked = r.db.try_iter().filter(|m| matches!(m, Db::Undo { change: 2, viewer: Some(v), .. } if v == "anna")).count();
+        assert_eq!(asked, 1);
+        undo(&mut r, 1, How::Done(true));
+        let job = r.undos.try_recv().unwrap();
+        r.say(ToService::ClearHistory);
+        well(&mut r, job, false);
+        r.pass(12);
+        assert!(changed(&r.heard()).is_empty(), "nothing comes back after history is deleted");
+    }
+
     fn changed(m: &[ToUi]) -> Vec<Change> {
         m.iter().filter_map(|m| if let ToUi::Changed(c) = m { Some(c.clone()) } else { None }).flatten().collect()
     }
@@ -3412,6 +3551,7 @@ mod tests {
             probe: Box::new(FakeProbe),
             changes: Box::new(FakePc::default()),
             viewer: Box::new(|| None),
+            undo: Box::new(FakeUndo),
         };
         let cfg = Config { db: db.clone(), start_in_monitor: false, env: Env { boot: 1, utc_offset: || 0 }, on_stall: || panic!("stalled") };
         let h = start(cfg, sink.clone(), rx, parts);
@@ -3472,6 +3612,7 @@ mod tests {
                 probe: Box::new(FakeProbe),
                 changes: Box::new(FakePc::default()),
                 viewer: Box::new(|| None),
+                undo: Box::new(FakeUndo),
             };
             let cfg = Config { db: db.clone(), start_in_monitor, env: Env { boot: 1, utc_offset: || 0 }, on_stall: || panic!("stalled") };
             let h = start(cfg, sink.clone(), rx, parts);

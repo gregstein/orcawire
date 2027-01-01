@@ -710,6 +710,7 @@ impl Ledger {
         let Some(r) = self.open.get_mut(&id).filter(|r| at - r.change.last <= FOLD && at - r.change.last >= -FOLD) else { return false };
         r.change.last = r.change.last.max(at);
         r.change.count = r.change.count.saturating_add(count as u32);
+        r.change.undone &= !count; // It happened again.
         if after.is_some() {
             r.change.after = after;
         }
@@ -752,10 +753,23 @@ impl Ledger {
             actor: s.actor,
             earlier: s.earlier,
             many,
+            undone: false,
         };
         self.open.insert(id, Row { change, owner: s.owner });
         self.dirty.insert(id);
         (!over).then_some(id)
+    }
+
+    /// The row as it is now, if it may still grow.
+    pub fn mark(&mut self, id: i64, undone: bool) -> Option<Row> {
+        let r = self.open.get_mut(&id)?;
+        r.change.undone = undone;
+        Some(r.clone())
+    }
+
+    /// The newest id that was given.
+    pub fn last(&self) -> i64 {
+        self.next - 1
     }
 
     /// Rows that are new or grew since the last call, oldest first.

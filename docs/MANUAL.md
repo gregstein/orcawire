@@ -107,7 +107,25 @@ Repeats within 10 minutes share a row. So do many files that one program changes
 never opened or copied, only their names and paths are kept. Passwords in the registry and what a command is given are left
 out. Changes in your own folders and settings are shown only while you are the one at the PC.
 
-To turn it off, use Track changes in Settings, Data. It also pauses while Record history is off.
+To undo a change, press its button in the list or under the details. The line at the bottom can take that back.
+
+| Change | Button |
+|---|---|
+| Added to startup | Removes it. A scheduled task is turned off instead |
+| Service installed, stopped or started | Turns it off, starts it or stops it |
+| Start of a service changed | Changes it back |
+| Registry value or root certificate added | Removes it |
+| Number in the registry changed | Changes it back |
+| File added, renamed or moved, or put in the Recycle Bin | Moves it to the Recycle Bin, back, or restores it |
+
+The rest has no button: OrcaWire doesn't keep old contents of files or registry text, and leaves drivers and services
+that Windows needs alone. Programs are uninstalled in Windows. If something has changed again since, OrcaWire usually
+leaves it as it is and says so. What concerns everyone on the PC takes an administrator account.
+
+Change notifications in Settings, Data shows new changes at the bottom right for a few seconds. It is off until you
+turn it on.
+
+To turn it all off, use Track changes in Settings, Data. It also pauses while Record history is off.
 
 What it can't tell you:
 - Who read or copied a file. Windows reports changes, so a copy shows up only where it lands, such as on a USB drive.

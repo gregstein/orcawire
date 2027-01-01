@@ -70,6 +70,14 @@ administrator rights can always win, but not with the ordinary commands, and not
 
 ## Anti-theft
 - It lists what changed on the PC and blocks, scans and judges nothing. No row is an alert.
+- **Undo** happens only when the user presses the button. `Change::fix` in `proto` decides from the row what is possible,
+  for the window and the service alike. The window sends the id of a change, never a path or a value, and the service
+  acts on its own row (`undo.rs`). It checks that the thing still is what the row says, touches a user's registry with
+  that user's rights, and the rest of Windows only for administrators. Files are moved by the window itself, which has
+  no more rights than the user. What was removed is kept in memory for taking it back, the last 20, until the service
+  stops. It is never written to the database, as it may hold what rows leave out.
+- **Change notifications** (`news.rs`) are off by default. They gather in one window above the mini graph, hold still under
+  the pointer, leave out what undoing caused, and never take the keyboard or the place of a request.
 - **What changed** comes from sources that don't miss things quietly: folder notifications for personal folders, and for the
   rest a reading every 2 to 20 seconds that is compared with the last one (`watch.rs`, `changes.rs`). What can be
   lost says so with a row of its own.

@@ -273,7 +273,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS device(mac BLOB PRIMARY KEY, addr TEXT NOT NULL, name TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS change(id INTEGER PRIMARY KEY, first INTEGER NOT NULL, last INTEGER NOT NULL, count INTEGER NOT NULL,
                 area INTEGER NOT NULL, action INTEGER NOT NULL, what TEXT NOT NULL, place TEXT NOT NULL, old TEXT, new TEXT,
-                actor INTEGER NOT NULL, name TEXT, path TEXT, earlier INTEGER NOT NULL, many INTEGER NOT NULL, owner TEXT);
+                actor INTEGER NOT NULL, name TEXT, path TEXT, earlier INTEGER NOT NULL, many INTEGER NOT NULL, owner TEXT, undone INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS change_area ON change(area, id);
              CREATE TABLE IF NOT EXISTS known(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
              INSERT INTO profile SELECT {FIRST_PROFILE}, 'Default', COALESCE((SELECT v FROM setting WHERE k='mode'), 'monitor') WHERE NOT EXISTS(SELECT 1 FROM profile);
@@ -402,8 +402,8 @@ impl Store {
                         Actor::Unknown => (2, None, None),
                         Actor::NotReported => (3, None, None),
                     };
-                    tx.prepare_cached("INSERT OR REPLACE INTO change VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)")?.execute(params![
-                        c.id, c.first, c.last, c.count, c.area as i64, c.action as i64, c.what, c.place, c.before, c.after, actor, name, path, c.earlier, c.many, owner
+                    tx.prepare_cached("INSERT OR REPLACE INTO change VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?.execute(params![
+                        c.id, c.first, c.last, c.count, c.area as i64, c.action as i64, c.what, c.place, c.before, c.after, actor, name, path, c.earlier, c.many, owner, c.undone
                     ])?
                 }
                 Write::Known(k, v) => tx.execute("INSERT OR REPLACE INTO known VALUES(?1,?2)", params![k, v])?,
@@ -585,34 +585,17 @@ impl Store {
             None => "1".into(),
         };
         let mut q = self.history.db.prepare_cached(&format!(
-            "SELECT id, first, last, count, area, action, what, place, old, new, actor, name, path, earlier, many FROM change
+            "SELECT {CHANGE} FROM change
              WHERE {area} AND (owner IS NULL OR owner=?1) AND (?2 IS NULL OR path=?2) AND (?3 IS NULL OR id < ?3) ORDER BY id DESC LIMIT {PAGE}"
         ))?;
-        let rows = q.query_map(params![viewer, by, before], |r| {
-            let actor = match r.get(10)? {
-                0i64 => Actor::Program { name: r.get(11)?, path: r.get(12)? },
-                1 => Actor::Ended,
-                2 => Actor::Unknown,
-                3 => Actor::NotReported,
-                n => return Err(rusqlite::Error::IntegralValueOutOfRange(10, n)),
-            };
-            Ok(Change {
-                id: r.get(0)?,
-                first: r.get(1)?,
-                last: r.get(2)?,
-                count: r.get(3)?,
-                area: numbered(&Area::ALL, 4, r.get(4)?)?,
-                action: numbered(&Action::ALL, 5, r.get(5)?)?,
-                what: r.get(6)?,
-                place: r.get(7)?,
-                before: r.get(8)?,
-                after: r.get(9)?,
-                actor,
-                earlier: r.get(13)?,
-                many: r.get(14)?,
-            })
-        })?;
+        let rows = q.query_map(params![viewer, by, before], change_from)?;
         rows.collect()
+    }
+
+    /// One change, with whose it is.
+    pub fn change(&self, id: i64) -> Result<Option<ChangeRow>> {
+        let mut q = self.history.db.prepare_cached(&format!("SELECT {CHANGE}, owner FROM change WHERE id=?1"))?;
+        q.query_row([id], |r| Ok(ChangeRow { change: change_from(r)?, owner: r.get(16)? })).optional()
     }
 
     /// Programs that changed something, by when they last did.
@@ -684,6 +667,34 @@ fn mode_from(name: &str) -> Option<Mode> {
 
 fn rule_from(n: i64) -> Result<Rule> {
     [Rule::Unset, Rule::Allow, Rule::Block].into_iter().find(|r| *r as i64 == n).ok_or(rusqlite::Error::IntegralValueOutOfRange(0, n))
+}
+
+const CHANGE: &str = "id, first, last, count, area, action, what, place, old, new, actor, name, path, earlier, many, undone";
+
+fn change_from(r: &Row) -> Result<Change> {
+    let actor = match r.get(10)? {
+        0i64 => Actor::Program { name: r.get(11)?, path: r.get(12)? },
+        1 => Actor::Ended,
+        2 => Actor::Unknown,
+        3 => Actor::NotReported,
+        n => return Err(rusqlite::Error::IntegralValueOutOfRange(10, n)),
+    };
+    Ok(Change {
+        id: r.get(0)?,
+        first: r.get(1)?,
+        last: r.get(2)?,
+        count: r.get(3)?,
+        area: numbered(&Area::ALL, 4, r.get(4)?)?,
+        action: numbered(&Action::ALL, 5, r.get(5)?)?,
+        what: r.get(6)?,
+        place: r.get(7)?,
+        before: r.get(8)?,
+        after: r.get(9)?,
+        actor,
+        earlier: r.get(13)?,
+        many: r.get(14)?,
+        undone: r.get(15)?,
+    })
 }
 
 fn numbered<T: Copy>(all: &[T], column: usize, n: i64) -> Result<T> {
@@ -785,7 +796,7 @@ pub(crate) mod tests {
         let actor = path.map_or(Actor::Unknown, |p| Actor::Program { name: p.to_uppercase(), path: p.into() });
         let change = Change {
             id, first: NOW, last: NOW + id, count: 2, area, action: Action::Renamed, what: format!("w{id}"), place: "p".into(),
-            before: Some("b".into()), after: None, actor, earlier: id == 1, many: id == 2,
+            before: Some("b".into()), after: None, actor, earlier: id == 1, many: id == 2, undone: id == 3,
         };
         ChangeRow { change, owner: owner.map(Into::into) }
     }
@@ -806,6 +817,7 @@ pub(crate) mod tests {
         assert_eq!(ids(s.changes(None, None, None, None).unwrap()), [3, 2], "nobody is signed in");
         assert_eq!(ids(s.changes(Some("anna"), Some(Area::Files), None, None).unwrap()), [2, 1]);
         assert_eq!(ids(s.changes(Some("anna"), None, Some("a"), Some(3)).unwrap()), [1]);
+        assert_eq!((s.change(4).unwrap(), s.change(5).unwrap()), (Some(rows[3].clone()), None));
         let by = s.changers(Some("anna")).unwrap();
         assert_eq!(by, [Changer { name: "A".into(), path: "a".into(), last: NOW + 3, counts: vec![(Area::Files, 2), (Area::Registry, 2)] }]);
         // The same id again is the same row, grown.

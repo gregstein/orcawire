@@ -257,6 +257,8 @@ impl OrcaWire {
             (true, false) => "Paused while Record history is off.",
             (false, _) => "Off. Changes to this PC aren't watched. What was listed before stays under Anti-theft.",
         }, t).child(switch("tracking", track, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.set_tracking(!track, cx)))));
+        rows.push(line("Change notifications", if track && on { "Shows each change at the bottom right for a few seconds, with a button to undo it where that is possible." } else { "Shows nothing while changes aren't tracked." }, t)
+            .child(switch("news", self.prefs.news, self.keys, t).on_click(cx.listener(|w, _, _, cx| w.toggle_news(cx)))));
         rows.push(if self.asking == Some(Ask::ClearHistory) {
             line("Delete all traffic history, the log and listed changes?", "This can't be undone. Your rules, the app list and the device list stay.", t).bg(t.plot)
                 .child(filled("delete-history", "Delete", self.keys, t).on_click(cx.listener(|w, _, _, cx| w.clear_history(cx)))).child(self.cancel(t, cx))

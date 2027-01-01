@@ -240,7 +240,7 @@ pub fn demo_changes(now: i64) -> Vec<Change> {
     let n = all.len() as i64;
     all.into_iter().enumerate().map(|(i, (ago, area, action, what, place, before, after, actor, count))| Change {
         id: n - i as i64, first: now - ago, last: now - ago + if count > 1 { 30 } else { 0 }, count, area, action, what: what.into(), place: place.into(),
-        before: before.map(Into::into), after: after.map(Into::into), actor, earlier: what == "Print Spooler", many: what == "Photos",
+        before: before.map(Into::into), after: after.map(Into::into), actor, earlier: what == "Print Spooler", many: what == "Photos", undone: false,
     }).collect()
 }
 

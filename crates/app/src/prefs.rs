@@ -23,11 +23,13 @@ pub struct Prefs {
     /// Windows opens OrcaWire for every user at sign-in. Off, it closes again at once.
     pub sign_in: bool,
     pub mini_at: Option<(i32, i32)>,
+    /// Shows changes to the PC as they happen.
+    pub news: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { appearance: Appearance::Ocean, sort: Sort::Total, window: None, maximized: false, mini: false, sign_in: true, mini_at: None }
+        Self { appearance: Appearance::Ocean, sort: Sort::Total, window: None, maximized: false, mini: false, sign_in: true, mini_at: None, news: false }
     }
 }
 
@@ -56,6 +58,7 @@ impl Prefs {
                 "maximized" => p.maximized = v == "yes",
                 "mini" => p.mini = v == "yes",
                 "sign_in" => p.sign_in = v != "no",
+                "news" => p.news = v == "yes",
                 "mini_at" => p.mini_at = numbers(v).map(|[x, y]| (x, y)),
                 _ => {}
             }
@@ -66,10 +69,10 @@ impl Prefs {
     fn text(&self) -> String {
         let yes = |on| if on { "yes" } else { "no" };
         let mut s = format!(
-            "appearance={}\nsort={}\nmaximized={}\nmini={}\nsign_in={}\n",
+            "appearance={}\nsort={}\nmaximized={}\nmini={}\nsign_in={}\nnews={}\n",
             match self.appearance { Appearance::Ocean => "ocean", Appearance::System => "system", Appearance::Light => "light", Appearance::Dark => "dark" },
             match self.sort { Sort::Total => "total", Sort::Down => "down", Sort::Up => "up" },
-            yes(self.maximized), yes(self.mini), yes(self.sign_in),
+            yes(self.maximized), yes(self.mini), yes(self.sign_in), yes(self.news),
         );
         if let Some([x, y, w, h]) = self.window {
             s += &format!("window={x},{y},{w},{h}\n");
@@ -205,7 +208,7 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_back() {
-        let p = Prefs { appearance: Appearance::Dark, sort: Sort::Up, window: Some([-1900, 40, 1080, 740]), maximized: true, mini: true, sign_in: false, mini_at: Some((12, -8)) };
+        let p = Prefs { appearance: Appearance::Dark, sort: Sort::Up, window: Some([-1900, 40, 1080, 740]), maximized: true, mini: true, news: true, sign_in: false, mini_at: Some((12, -8)) };
         assert_eq!(Prefs::parse(&p.text()), p);
         assert_eq!(Prefs::parse(&Prefs::default().text()), Prefs::default());
     }
