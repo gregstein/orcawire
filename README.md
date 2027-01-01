@@ -18,7 +18,7 @@ See which apps use your internet, and block the ones you don't want. A free Glas
 - Usage by app, host, country and port
 - Who made an app and what started it
 - Alerts for new devices and DNS changes
-- Anti-theft: lists changes to files, registry, services, startup, accounts, USB and programs
+- Anti-theft: lists changes to files, registry, services, startup, accounts, USB and programs, with undo for many
 - Restarts itself if malware kills it
 - No kernel driver, account or telemetry
 
