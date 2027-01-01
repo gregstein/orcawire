@@ -379,7 +379,7 @@ impl Origin {
 
 /// A shared service process is best known by what it does. Several services share one only in a few
 /// fixed groups: the largest is the one that starts Store apps and their helpers.
-fn host_name(services: &[(String, String)]) -> Option<&str> {
+pub fn host_name(services: &[(String, String)]) -> Option<&str> {
     let named = |name: &str| services.iter().find(|s| s.0.eq_ignore_ascii_case(name));
     let only = || (services.len() == 1).then(|| &services[0]);
     only().or_else(|| named("Schedule")).or_else(|| named("DcomLaunch")).map(|s| s.1.as_str())

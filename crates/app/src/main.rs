@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! OrcaWire's interface. `--demo` shows sample data; with it, `--dark`, `--light`, `--size=900x600` and
-//! `--page=usage|log|devices|settings|app|span|menu|long|mini|setup|replace|stopped` (more in `scene`) open a given view, and `--no-alert`
+//! `--page=usage|log|devices|theft|settings|app|span|menu|long|mini|setup|replace|stopped` (more in `scene`) open a given view, and `--no-alert`
 //! leaves the request alert out. `--tray` starts without the window, as Windows does at sign-in; with `--demo`, Details in
 //! the alert opens it. `--page=sweep` keeps a pointer moving over the graph, for tools/compare.ps1.
 mod alert;
@@ -26,6 +26,7 @@ mod scene;
 mod scroll;
 mod settings;
 mod shut;
+mod theft;
 mod theme;
 mod time;
 mod traffic;
@@ -43,7 +44,7 @@ use theme::Appearance;
 use time::now;
 use orcawire_proto::*;
 
-actions!(orcawire, [Next, Previous, Traffic, Usage, Log, Devices, Settings, Find, Waiting, Back]);
+actions!(orcawire, [Next, Previous, Traffic, Usage, Log, Devices, Theft, Settings, Find, Waiting, Back]);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -51,6 +52,8 @@ pub enum Page {
     Usage,
     Log,
     Devices,
+    /// What changed on the PC, called Anti-theft.
+    Theft,
     Settings,
 }
 
@@ -102,6 +105,8 @@ struct Wanted {
     remotes: u32,
     scan: u32,
     trace: u32,
+    changes: u32,
+    older_changes: u32,
 }
 
 impl Wanted {
@@ -132,6 +137,8 @@ pub struct OrcaWire {
     /// When the switch or the mode last changed while OrcaWire looked on.
     pub switched: Option<Instant>,
     pub recording: bool,
+    /// Changes to the PC are watched, as long as history is recorded.
+    pub tracking: bool,
     pub profiles: Vec<Profile>,
     pub profile: ProfileId,
     pub prompts: Vec<Prompt>,
@@ -183,6 +190,7 @@ pub struct OrcaWire {
     pub alerts: Vec<Alert>,
     pub blocked: Vec<BlockedRow>,
     pub log: pages::Log,
+    pub theft: theft::View,
     pub devices: Option<Vec<Device>>,
     /// Since when the network is being scanned.
     pub scanning: Option<Instant>,
@@ -239,10 +247,10 @@ impl OrcaWire {
         let me = cx.entity();
         let root = cx.focus_handle();
         let mut w = Self {
-            model: Model::default(), frozen: None, demo, page: Page::Traffic, clicked: None, service: Service::Connecting, old: false, newer: false, outcome: None, firewall: true, mode: Mode::Monitor, switched: None, recording: true, profiles: vec![], profile: 0,
+            model: Model::default(), frozen: None, demo, page: Page::Traffic, clicked: None, service: Service::Connecting, old: false, newer: false, outcome: None, firewall: true, mode: Mode::Monitor, switched: None, recording: true, tracking: true, profiles: vec![], profile: 0,
             prompts: vec![], at: 0, front: None, answered: None, told: None, lifetime: Lifetime::Always, alert: None, no_alert: false, pressed: None, mini: None, notice: None, notices: 0, problem: None,
             range: Range::Live, past: None, span: None, span_rows: vec![], hover: None, drag: None, inside: false, sort: prefs.sort, over_list: false, selected: None, menu: None, asked_rule: None, lines: Default::default(), detail: None,
-            by: Dimension::App, days: 1, asked: (0, 0), usage: None, risen: motion::Value::new(1.), rising: false, filter: cx.new(|cx| input::TextInput::new(cx, "Find an app").max_len(80)), exporting: false, alerts: vec![], blocked: vec![], log: Default::default(), devices: None, scanning: None, plan: Default::default(), asking: None, field: cx.new(|cx| input::TextInput::new(cx, "")), wrong: None, settings_at: Default::default(), setup_at: Default::default(), devices_at: Default::default(), scan_from: 0, section: Default::default(), picking: false, appearance, prefs, keeping: None,
+            by: Dimension::App, days: 1, asked: (0, 0), usage: None, risen: motion::Value::new(1.), rising: false, filter: cx.new(|cx| input::TextInput::new(cx, "Find an app").max_len(80)), exporting: false, alerts: vec![], blocked: vec![], log: Default::default(), theft: Default::default(), devices: None, scanning: None, plan: Default::default(), asking: None, field: cx.new(|cx| input::TextInput::new(cx, "")), wrong: None, settings_at: Default::default(), setup_at: Default::default(), devices_at: Default::default(), scan_from: 0, section: Default::default(), picking: false, appearance, prefs, keeping: None,
             search: cx.new(|cx| input::TextInput::new(cx, "Find an app").max_len(80)), list: Default::default(),
             root: root.clone(), list_focus: cx.focus_handle().tab_index(0).tab_stop(true), menu_focus: cx.focus_handle(), rule_focus: cx.focus_handle().tab_index(0).tab_stop(true), alert_focus: cx.focus_handle(), keys: false, alert_keys: false,
             drawn: None, graph: cx.new(|cx| views::Part::new(&me, OrcaWire::graph, cx)),
@@ -354,6 +362,19 @@ impl OrcaWire {
             }
             "log" => self.open(Page::Log, cx),
             "devices" => self.open(Page::Devices, cx),
+            "theft" => self.open(Page::Theft, cx),
+            "theft-programs" | "theft-program" | "theft-open" | "theft-empty" | "theft-off" | "theft-files" => {
+                self.open(Page::Theft, cx);
+                let first = model::demo_changers(now()).remove(0);
+                match name {
+                    "theft-programs" => self.turn_to(theft::Tab::Processes, None, cx),
+                    "theft-program" => self.turn_to(theft::Tab::Processes, Some((first.path, first.name)), cx),
+                    "theft-files" => self.turn_to(theft::Tab::In(Area::Files), None, cx),
+                    "theft-open" => self.theft.open_first(),
+                    "theft-empty" => self.theft.set(vec![]),
+                    _ => self.set_tracking(false, cx),
+                }
+            }
             "devices-long" => {
                 self.open(Page::Devices, cx);
                 self.devices = Some((0..5).flat_map(|_| model::demo_devices(now())).collect());
@@ -474,8 +495,8 @@ impl OrcaWire {
     fn on(&mut self, m: ToUi, cx: &mut Context<Self>) {
         let want = &self.want;
         match m {
-            ToUi::Welcome { firewall, mode, recording, apps, .. } => {
-                (self.firewall, self.mode, self.recording) = (firewall, mode, recording);
+            ToUi::Welcome { firewall, mode, recording, tracking, apps, .. } => {
+                (self.firewall, self.mode, self.recording, self.tracking) = (firewall, mode, recording, tracking);
                 apps.into_iter().for_each(|a| self.model.put_app(a));
                 self.show_tray();
             }
@@ -503,6 +524,14 @@ impl OrcaWire {
                 self.show_tray();
             }
             ToUi::RecordingChanged(on) => self.recording = on,
+            ToUi::TrackingChanged(on) => self.tracking = on,
+            ToUi::Changed(rows) => {
+                self.theft_news(rows, cx);
+                if self.page != Page::Theft { return }
+            }
+            ToUi::Changes { request, rows } if request == want.changes => self.theft.set(rows),
+            ToUi::Changes { request, rows } if request == want.older_changes => self.theft.extend(rows),
+            ToUi::Changers { request, rows } if request == want.changes => self.theft.changers = Some(rows),
             ToUi::Profiles { list, current } => {
                 if current != self.profile && matches!(self.notice, Some(Notice { undo: Some(Undo::Rule(..)), .. })) {
                     self.notice = None; // That rule is in the profile just left.
@@ -828,6 +857,14 @@ impl OrcaWire {
         cx.notify();
     }
 
+    pub fn set_tracking(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.send(ToService::SetTracking(on));
+        if self.demo {
+            self.tracking = on;
+        }
+        cx.notify();
+    }
+
     pub fn use_profile(&mut self, id: ProfileId, cx: &mut Context<Self>) {
         self.send(ToService::UseProfile(id));
         if self.demo {
@@ -925,8 +962,38 @@ impl OrcaWire {
             Page::Devices if self.demo => self.devices = Some(pages::latest_first(model::demo_devices(now()))),
             Page::Devices => self.send(ToService::Devices { request, scan: false }),
             Page::Log if !self.demo => self.ask_blocked(),
+            Page::Theft => self.ask_changes(cx),
             _ => {}
         }
+        cx.notify();
+    }
+
+    /// For the open tab of Anti-theft. What is there stays until the answer comes.
+    fn ask_changes(&mut self, cx: &mut Context<Self>) {
+        let request = self.want.next();
+        self.want.changes = request;
+        let (area, by) = (self.theft.tab.area(), self.theft.by.as_ref().map(|b| b.0.clone()));
+        if self.demo {
+            if self.theft.listing() {
+                self.on(ToUi::Changers { request, rows: model::demo_changers(now()) }, cx);
+            } else {
+                self.theft.set(vec![]);
+                let rows = model::demo_changes(now());
+                self.theft.add(&rows);
+            }
+        } else if self.theft.listing() {
+            self.send(ToService::Changers { request });
+        } else {
+            self.theft.expect();
+            self.send(ToService::Changes { request, area, by, before: None });
+        }
+    }
+
+    pub fn older_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(before) = self.theft.oldest().filter(|_| !self.theft.asking) else { return };
+        self.theft.asking = true;
+        self.want.older_changes = self.want.next();
+        self.send(ToService::Changes { request: self.want.older_changes, area: self.theft.tab.area(), by: self.theft.by.as_ref().map(|b| b.0.clone()), before: Some(before) });
         cx.notify();
     }
 
@@ -988,8 +1055,9 @@ impl OrcaWire {
         (self.alerts, self.blocked, self.span, self.usage) = (vec![], vec![], None, None);
         (self.log.older, self.log.asking) = (false, false);
         self.relog();
+        self.theft.clear();
         self.ask_range();
-        self.say("History and log deleted.".into(), None, cx);
+        self.say("History, log and listed changes deleted.".into(), None, cx);
     }
 
     pub fn set_range(&mut self, range: Range, cx: &mut Context<Self>) {
@@ -1062,7 +1130,12 @@ impl OrcaWire {
     /// Escape undoes the innermost thing that is open. It never answers a request.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() || std::mem::take(&mut self.picking) || self.leave_app(cx) || self.asking.take().is_some() {
-            window.focus(if matches!(self.page, Page::Traffic | Page::Usage | Page::Log) { &self.list_focus } else { &self.root });
+            window.focus(if matches!(self.page, Page::Traffic | Page::Usage | Page::Log | Page::Theft) { &self.list_focus } else { &self.root });
+        } else if self.page == Page::Theft {
+            if !self.theft.close() && self.theft.by.is_some() {
+                self.turn_to(theft::Tab::Processes, None, cx);
+            }
+            window.focus(&self.list_focus);
         } else if self.page == Page::Usage {
             self.filter.update(cx, |s, cx| s.clear(cx));
             self.sift(cx);
@@ -1088,6 +1161,7 @@ impl OrcaWire {
             Page::Traffic if self.selected.is_none() => self.selected = self.listed(cx).first().map(|r| r.0),
             Page::Usage => if let Some(u) = self.usage.as_mut() { u.mark_first() },
             Page::Log => self.log.mark_first(),
+            Page::Theft => self.theft.mark_first(),
             _ => {}
         }
         cx.notify();
@@ -1210,7 +1284,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("tab", Next, None), KeyBinding::new("shift-tab", Previous, None), KeyBinding::new("escape", Back, None),
             KeyBinding::new("ctrl-1", Traffic, None), KeyBinding::new("ctrl-2", Usage, None), KeyBinding::new("ctrl-3", Log, None),
-            KeyBinding::new("ctrl-4", Devices, None), KeyBinding::new("ctrl-5", Settings, None), KeyBinding::new("ctrl-f", Find, None), KeyBinding::new("f6", Waiting, None),
+            KeyBinding::new("ctrl-4", Devices, None), KeyBinding::new("ctrl-5", Theft, None), KeyBinding::new("ctrl-6", Settings, None), KeyBinding::new("ctrl-f", Find, None), KeyBinding::new("f6", Waiting, None),
         ]);
         // Never larger than the screen, which at 200% scaling can be under 600 units high.
         let screen = cx.primary_display().map_or(size(px(w), px(h)), |d| d.bounds().size);

@@ -146,19 +146,23 @@ impl Identity {
         if let Some(hit) = lock(&self.paths).get(nt) {
             return hit.clone();
         }
+        // Not cached: the volume may get a letter later.
+        let Some(dos) = self.on_drive(nt) else { return nt.into() };
+        // A server that does not answer would hold up everything that waits for this name.
+        let path = if dos.starts_with(r"\\") { dos } else { on_disk_case(&dos).unwrap_or(dos) };
+        insert_bounded(&mut lock(&self.paths), nt.into(), path.clone());
+        path
+    }
+
+    /// The path with its drive letter, without touching the file. `None` on a volume that has none.
+    pub fn on_drive(&self, nt: &str) -> Option<String> {
         let mut drives = lock(&self.drives);
         let mut dos = nt_to_dos(nt, &drives.list);
         if dos.is_none() && drives.read.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
             *drives = Drives { list: read_drives(), read: Some(Instant::now()) };
             dos = nt_to_dos(nt, &drives.list);
         }
-        drop(drives);
-        // Not cached: the volume may get a letter later.
-        let Some(dos) = dos else { return nt.into() };
-        // A server that does not answer would hold up everything that waits for this name.
-        let path = if dos.starts_with(r"\\") { dos } else { on_disk_case(&dos).unwrap_or(dos) };
-        insert_bounded(&mut lock(&self.paths), nt.into(), path.clone());
-        path
+        dos
     }
 
     /// Name and signer. Hashes the whole file the first time, which can take seconds for a large one.
@@ -292,9 +296,19 @@ impl Drop for ServiceManager {
 }
 
 fn running_services() -> windows::core::Result<HashMap<u32, Vec<Service>>> {
+    let mut found: HashMap<u32, Vec<Service>> = HashMap::new();
+    for (pid, service) in list_services(SERVICE_ACTIVE)? {
+        found.entry(pid).or_default().push(service);
+    }
+    found.values_mut().for_each(|names| names.sort());
+    Ok(found)
+}
+
+/// With the process each runs in, 0 when it does not run.
+pub fn list_services(state: ENUM_SERVICE_STATE) -> windows::core::Result<Vec<(u32, Service)>> {
     // SAFETY: opens the local manager with the right to list services and nothing else.
     let manager = ServiceManager(unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }?);
-    let mut found: HashMap<u32, Vec<Service>> = HashMap::new();
+    let mut found = vec![];
     let mut buffer = vec![0u64; 32 << 10]; // 256 KiB, the most the call accepts, aligned for its records
     let mut resume = 0;
     loop {
@@ -303,7 +317,7 @@ fn running_services() -> windows::core::Result<HashMap<u32, Vec<Service>>> {
         let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len() * 8) };
         // SAFETY: all out pointers are live locals.
         let r = unsafe {
-            let (info, kind, state) = (SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE);
+            let (info, kind) = (SC_ENUM_PROCESS_INFO, SERVICE_WIN32);
             EnumServicesStatusExW(manager.0, info, kind, state, Some(bytes), &mut needed, &mut count, Some(&mut resume), None)
         };
         let more = matches!(&r, Err(e) if e.code() == ERROR_MORE_DATA.to_hresult());
@@ -317,14 +331,13 @@ fn running_services() -> windows::core::Result<HashMap<u32, Vec<Service>>> {
         for row in rows {
             // SAFETY: as above, and names are NUL-terminated.
             if let (Ok(name), Ok(title)) = unsafe { (row.lpServiceName.to_string(), row.lpDisplayName.to_string()) } {
-                found.entry(row.ServiceStatusProcess.dwProcessId).or_default().push((name, title));
+                found.push((row.ServiceStatusProcess.dwProcessId, (name, title)));
             }
         }
         if !more || count == 0 {
             break;
         }
     }
-    found.values_mut().for_each(|names| names.sort());
     Ok(found)
 }
 

@@ -204,6 +204,63 @@ pub fn demo_older(now: i64) -> Vec<Alert> {
         .map(|(id, ago, kind, app, detail)| Alert { id, at: now - ago, kind, app, detail: detail.into(), read: true }).into()
 }
 
+/// Changes to the sample PC, newest first.
+pub fn demo_changes(now: i64) -> Vec<Change> {
+    use {Action::*, Area::*};
+    const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const SERVICES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services";
+    let apps = demo_apps();
+    let app = |id: AppId| apps.iter().find(|a| a.id == id).map_or(Actor::Unknown, |a| Actor::Program { name: a.name.clone(), path: a.path.clone() });
+    let explorer = || Actor::Program { name: "Windows Explorer".into(), path: r"C:\Windows\explorer.exe".into() };
+    let none = || Actor::NotReported;
+    type Sample<'a> = (i64, Area, Action, &'a str, &'a str, Option<&'a str>, Option<&'a str>, Actor, u32);
+    let all: [Sample; 20] = [
+        (40, Files, Changed, "Budget.xlsx", r"C:\Users\Sam\Documents\Budget.xlsx", None, None, Actor::Unknown, 3),
+        (180, Files, Added, "Budget.xlsx", r"E:\Budget.xlsx", None, None, explorer(), 1),
+        (210, Usb, Added, "Sample USB Flash Drive", r"USBSTOR\DISK&VEN_SAMPLE&PROD_FLASH\0123456789", None, Some("Sample maker"), none(), 1),
+        (420, Files, Recycled, "Old notes.txt", r"C:\Users\Sam\Desktop\Old notes.txt", None, None, explorer(), 1),
+        (900, Services, Stopped, "Kiln Update Service", r"HKLM\SYSTEM\CurrentControlSet\Services\KilnUpdate", None, None, none(), 4),
+        (1_300, Files, Added, "Photos", r"C:\Users\Sam\Pictures\Photos", None, None, app(2), 214),
+        (1_900, Accounts, Unlocked, "Sam", "", None, Some("At this PC"), none(), 1),
+        (2_050, Accounts, SignInFailed, "Sam", "", None, Some("At this PC"), none(), 2),
+        (3_900, Startup, Added, "Kiln Updater", RUN, None, Some(r"C:\Program Files\Kiln\updater.exe (with arguments)"), app(4), 1),
+        (3_930, Services, Added, "Kiln Update Service", r"HKLM\SYSTEM\CurrentControlSet\Services\KilnUpdate", None, Some(r"C:\Program Files\Kiln\service.exe, starts automatically, runs as LocalSystem"), none(), 1),
+        (3_960, Programs, Changed, "Kiln", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kiln", Some("Version 4.1, Kiln Works"), Some("Version 4.2, Kiln Works"), app(4), 1),
+        (3_990, Files, Changed, "kiln.exe", r"C:\Program Files\Kiln\kiln.exe", None, None, app(4), 1),
+        (7_200, Registry, Changed, "EnableLUA", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", Some("1"), Some("0"), Actor::Unknown, 1),
+        (9_400, Startup, Added, "Kiln Daily", r"Task Scheduler\Kiln\Kiln Daily", None, Some(r"C:\Program Files\Kiln\updater.exe (with arguments)"), none(), 1),
+        (88_000, Files, Renamed, "Report final.docx", r"C:\Users\Sam\Documents\Report final.docx", Some(r"C:\Users\Sam\Documents\Report.docx"), None, explorer(), 1),
+        (90_500, Usb, Removed, "Sample USB Flash Drive", r"USBSTOR\DISK&VEN_SAMPLE&PROD_FLASH\0123456789", None, None, none(), 1),
+        (93_000, Registry, Removed, "Blocked folder", r"HKLM\SOFTWARE\Policies\Sample", Some("1"), None, Actor::Ended, 1),
+        (95_000, Programs, Added, "Field Notes", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FieldNotes", None, Some("Version 1.0, Sample publisher"), Actor::Unknown, 1),
+        (97_000, Accounts, SignedIn, "Sam", "", None, Some("At this PC"), none(), 1),
+        (97_100, Services, Changed, "Print Spooler", r"HKLM\SYSTEM\CurrentControlSet\Services\Spooler", Some(r"C:\Windows\System32\spoolsv.exe, starts automatically"), Some(r"C:\Windows\System32\spoolsv.exe, turned off"), none(), 1),
+    ];
+    debug_assert!(all.iter().filter(|s| s.1 == Services).all(|s| s.4.starts_with(SERVICES)));
+    let n = all.len() as i64;
+    all.into_iter().enumerate().map(|(i, (ago, area, action, what, place, before, after, actor, count))| Change {
+        id: n - i as i64, first: now - ago, last: now - ago + if count > 1 { 30 } else { 0 }, count, area, action, what: what.into(), place: place.into(),
+        before: before.map(Into::into), after: after.map(Into::into), actor, earlier: what == "Print Spooler", many: what == "Photos",
+    }).collect()
+}
+
+pub fn demo_changers(now: i64) -> Vec<Changer> {
+    let mut out: Vec<Changer> = vec![];
+    for c in demo_changes(now) {
+        let Actor::Program { name, path } = c.actor else { continue };
+        let i = out.iter().position(|x| x.path == path).unwrap_or_else(|| {
+            out.push(Changer { name, path, last: c.last, counts: vec![] });
+            out.len() - 1
+        });
+        match out[i].counts.iter_mut().find(|x| x.0 == c.area) {
+            Some(x) => x.1 += c.count as u64,
+            None => out[i].counts.push((c.area, c.count as u64)),
+        }
+    }
+    out.iter_mut().for_each(|c| c.counts.sort());
+    out
+}
+
 pub fn demo_devices(now: i64) -> Vec<Device> {
     [("Living room printer", 21u8, 60, 900_000), ("", 34, 4_000, 7_000), ("study-laptop", 40, 12, 900_000)]
         .map(|(n, last, ago, first)| Device { addr: [192, 0, 2, last].into(), mac: [2, 0, 0x5E, 0x10, 0, last], name: (!n.is_empty()).then(|| n.into()), first_seen: now - first, last_seen: now - ago })

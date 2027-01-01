@@ -81,19 +81,59 @@ HTTPS, and the apps that used it. The usual use doesn't prove what the traffic w
 The Log lists first connections, blocked attempts, changed apps, new devices, and changes to DNS servers
 and proxy settings. Export on Usage and Log saves the listed rows as a CSV file, with times in UTC.
 
-App totals are kept for a year. Hosts, countries, types and addresses are kept for 90 days. With Record
-history off, traffic, blocked connections and first connections aren't saved. Rules, live figures and
-other alerts go on.
+App totals are kept for a year. Hosts, countries, types, addresses and changes to this PC are kept for 90 days.
+With Record history off, traffic, blocked connections, first connections and changes to this PC aren't saved.
+Rules, live figures and other alerts go on.
+
+## Anti-theft
+Anti-theft lists what changes on this PC: what it was, when, and which program did it where Windows says so.
+Select a change to see everything known about it. Export saves the listed rows as a CSV file.
+
+| Tab | Lists |
+|---|---|
+| Files | Files added, changed, renamed or deleted in your Desktop, Documents, Downloads, Pictures, Videos and Music folders. Files added, renamed or deleted on USB drives. New, replaced and deleted program files elsewhere. Entries in the hosts file |
+| Registry | Settings that decide what runs and how Windows protects itself, such as policies, sign-in programs, Defender exclusions, Windows Firewall, Remote Desktop and trusted root certificates |
+| Processes | The programs that changed something. Select one to see what |
+| Services | Services and drivers installed, removed or changed, and services that start or stop |
+| Startup | Programs added to or removed from sign-in and startup, and scheduled tasks |
+| Accounts | Sign-ins, unlocks, failed attempts, and accounts created, changed or deleted |
+| USB | USB devices, drives and memory cards connected or disconnected |
+| Programs | Programs installed, updated or uninstalled |
+
+It starts with how things are now and lists what changes from then on. Services, startup entries, registry
+settings and programs that changed while OrcaWire wasn't running are listed when it starts again, and marked as such.
+
+Repeats within 10 minutes share a row. So do many files that one program changes in the same folder. Your files are
+never opened or copied, only their names and paths are kept. Passwords in the registry and what a command is given are left
+out. Changes in your own folders and settings are shown only while you are the one at the PC.
+
+To turn it off, use Track changes in Settings, Data. It also pauses while Record history is off.
+
+What it can't tell you:
+- Who read or copied a file. Windows reports changes, so a copy shows up only where it lands, such as on a USB drive.
+  Uploads show up as traffic of the app, not as files.
+- Which program changed the contents of a file that already exists. Who added, renamed or deleted one is usually known.
+- Which program started, stopped or installed a service, or made a scheduled task. Windows does that for
+  them and doesn't say who asked.
+- Which program changed a registry value, in some cases. Windows often leaves out the key, so a program is named
+  only if it alone wrote a value of that name, type and size at that moment.
+- What was changed and put back within a few seconds.
+- Temporary files and what Git, Node and compilers write for themselves, which are left out.
+- Changes outside the places above, apps from the Microsoft Store, and files in folders on a server.
+- Sign-ins while the service wasn't running, or that Windows is set not to record.
+
+It reports and doesn't block. It can't find or lock a stolen PC, and anyone who can use your account can delete the
+list with Delete history.
 
 ## Keyboard
 
 | Key | Does |
 |---|---|
-| Ctrl+1 to Ctrl+5 | Opens Traffic, Usage, Log, Devices or Settings |
+| Ctrl+1 to Ctrl+6 | Opens Traffic, Usage, Log, Devices, Anti-theft or Settings |
 | Ctrl+F | Finds an app |
 | F6 | Goes to a waiting request; nothing is answered until you choose |
 | Esc | Closes a menu, leaves an app or clears a selection |
-| Arrows, Enter, Space | In the app list: move, open, change the rule |
+| Arrows, Enter, Space | In the app list: move, open, change the rule. In other lists: move and open |
 
 ## If something goes wrong
 **You are offline and suspect OrcaWire.** Turn the firewall switch off. If the window doesn't help, open

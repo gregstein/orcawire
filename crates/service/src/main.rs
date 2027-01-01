@@ -1,6 +1,7 @@
 //! OrcaWire's service. Started by Windows with `--service`; `--install`, `--uninstall` and `--recover`
 //! are run elevated, by the interface or from the Start menu.
 mod alerts;
+mod changes;
 mod engine;
 mod etw;
 mod geo;
@@ -12,6 +13,8 @@ mod origin;
 mod pipe;
 mod platform;
 mod store;
+mod trail;
+mod watch;
 mod wfp;
 
 use engine::{Config, Env, Input, Sink};

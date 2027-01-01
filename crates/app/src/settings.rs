@@ -249,13 +249,19 @@ impl OrcaWire {
                     .child(step("later", "+", if day == 28 { 1 } else { day + 1 }, cx))));
         }
         let on = self.recording;
-        rows.push(line("Record history", if on { "Traffic and the log are kept on this PC only: app totals for a year, addresses for 90 days." } else { "Paused. Traffic, blocked connections and first connections aren't saved. Rules, live figures and other alerts go on." }, t)
+        rows.push(line("Record history", if on { "Traffic, the log and changes to this PC are kept on this PC only: app totals for a year, addresses and changes for 90 days." } else { "Paused. Traffic, blocked connections, first connections and changes to this PC aren't saved. Rules, live figures and other alerts go on." }, t)
             .child(switch("recording", on, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.set_recording(!on, cx)))));
+        let track = self.tracking;
+        rows.push(line("Track changes", match (track, on) {
+            (true, true) => "Lists changes to files, the registry, services, startup, accounts, USB devices and programs under Anti-theft.",
+            (true, false) => "Paused while Record history is off.",
+            (false, _) => "Off. Changes to this PC aren't watched. What was listed before stays under Anti-theft.",
+        }, t).child(switch("tracking", track, self.keys, t).on_click(cx.listener(move |w, _, _, cx| w.set_tracking(!track, cx)))));
         rows.push(if self.asking == Some(Ask::ClearHistory) {
-            line("Delete all traffic history and the log?", "This can't be undone. Your rules, the app list and the device list stay.", t).bg(t.plot)
+            line("Delete all traffic history, the log and listed changes?", "This can't be undone. Your rules, the app list and the device list stay.", t).bg(t.plot)
                 .child(filled("delete-history", "Delete", self.keys, t).on_click(cx.listener(|w, _, _, cx| w.clear_history(cx)))).child(self.cancel(t, cx))
         } else {
-            line("Delete history", "Removes all traffic history and the log from this PC.", t).child(self.opens("clear", "Delete", Ask::ClearHistory, t, cx))
+            line("Delete history", "Removes all traffic history, the log and the changes under Anti-theft from this PC.", t).child(self.opens("clear", "Delete", Ask::ClearHistory, t, cx))
         });
         rows
     }
@@ -278,7 +284,7 @@ fn about_rows(t: Theme) -> [Div; 4] {
     [
         line("OrcaWire", concat!("Version ", env!("CARGO_PKG_VERSION")), t),
         line("Licence", "Copyright 2026 Med Amine Belbachir. Free for non-commercial use under the PolyForm Noncommercial License 1.0.0. Source: github.com/gregstein/orcawire", t),
-        line("Keyboard", "Ctrl+1 to 5 opens a page, Ctrl+F finds an app, F6 goes to a waiting request, Esc goes back. In the app list, arrows move, Enter opens and Space changes the rule.", t),
+        line("Keyboard", "Ctrl+1 to 6 opens a page, Ctrl+F finds an app, F6 goes to a waiting request, Esc goes back. In the app list, arrows move, Enter opens and Space changes the rule.", t),
         line("Credits", "IP geolocation by DB-IP.com, CC BY 4.0. Icons by Phosphor. Flags by flag-icons. Type is IBM Plex Sans.", t),
     ]
 }

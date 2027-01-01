@@ -1,7 +1,7 @@
 //! Joins the Windows modules to the engine's traits. Conversions only: no decisions here.
 use crate::engine::{self, Capture, Firewall, Flow, Geo, Identify, Parts, Policy, Sink};
 use crate::origin::Origin;
-use crate::{alerts, etw, geo, identity, store, wfp};
+use crate::{alerts, etw, geo, identity, store, watch, wfp};
 use std::collections::HashMap;
 use crate::install::{Host, WindowsHost, WEIR};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -135,6 +135,8 @@ pub fn parts(sink: &Sink) -> Result<Parts, String> {
     Ok(Parts {
         capture: Box::new(Traffic { trace, ids: ids.clone(), origin: origin.clone(), batch: Default::default() }),
         firewall: Box::new(Wfp { open: None, drops }),
+        changes: Box::new(watch::Pc::new(ids.clone())),
+        viewer: Box::new(watch::viewer),
         identify: Arc::new(Files(ids, origin)),
         geo: Box::new(Countries),
         probe: Box::new(alerts::SystemProbe::default()),

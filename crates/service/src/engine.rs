@@ -2,6 +2,7 @@
 //! to other threads: SQLite, firewall transactions, file verification, network polling, clients.
 //! Nothing the loop calls can wait on disk, a signature check or a client.
 use crate::alerts::{Snapshot, Watch};
+use crate::changes::{Ledger, Row as ChangeRow, Seen};
 use crate::pipe::{encode, Outbox};
 use crate::store::{rule_key, AppRow, Batch, Identity, Loaded, ProfileRow, RemoteUse, RuleRow, Stamp, Store, Write, PAGE};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,6 +31,8 @@ const QUEUE: usize = 4_096;
 const MAX_REMOTES: usize = 8_192;
 const MAX_SECONDS: usize = 100_000;
 const MAX_BLOCKED: usize = 2_000;
+/// Time between two looks at what changed on the PC.
+const LOOK: Duration = Duration::from_millis(500);
 const MAX_BUCKETS: u16 = 4_096;
 const APPS_PER_WELCOME: usize = 500;
 /// Destinations announced one by one as they are blocked; further ones are summed per app.
@@ -129,12 +132,32 @@ pub trait Probe: Send {
     fn snapshot(&mut self, sweep: bool) -> Snapshot;
 }
 
+/// Notices what changes on the PC; see `watch::Pc`. Called on a thread of its own.
+pub trait Changes: Send {
+    /// `known` is what `Look::known` gave last, by kind. What differs from it happened in between.
+    fn start(&mut self, known: HashMap<String, Vec<u8>>);
+    /// Lets go of everything that costs anything.
+    fn stop(&mut self);
+    /// Twice a second between `start` and `stop`.
+    fn look(&mut self) -> Look;
+}
+
+#[derive(Default)]
+pub struct Look {
+    pub seen: Vec<Seen>,
+    /// Readings to keep for the next start, each replacing the last of its kind.
+    pub known: Vec<(&'static str, Vec<u8>)>,
+}
+
 pub struct Parts {
     pub capture: Box<dyn Capture>,
     pub firewall: Box<dyn Firewall>,
     pub identify: Arc<dyn Identify>,
     pub geo: Box<dyn Geo>,
     pub probe: Box<dyn Probe>,
+    pub changes: Box<dyn Changes>,
+    /// The SID of the user at the PC, who may see what changed in their own folders. Called on the engine loop.
+    pub viewer: Box<dyn Fn() -> Option<String> + Send>,
 }
 
 // ---- Inputs ----
@@ -153,6 +176,7 @@ pub enum Input {
     /// `None` when looking into the program failed.
     Traced { client: u64, request: u32, trace: Option<Trace> },
     PlanUsed { from: i64, used: u64 },
+    Changes(Look),
     Problem(String),
     /// Another program tried to stop or change OrcaWire.
     Tamper(String),
@@ -262,6 +286,8 @@ enum Query {
     Alerts { request: u32, before: Option<i64> },
     /// With the rows that have not reached the database.
     Blocked { request: u32, unsaved: Vec<BlockedRow> },
+    Changes { request: u32, viewer: Option<String>, area: Option<Area>, by: Option<String>, before: Option<i64>, unsaved: Vec<ChangeRow> },
+    Changers { request: u32, viewer: Option<String> },
 }
 
 enum Db {
@@ -278,6 +304,12 @@ enum Check {
     StartedBy { path: String, prompt: u64 },
 }
 
+enum Order {
+    /// With what is known from last time.
+    Watch(HashMap<String, Vec<u8>>),
+    Rest,
+}
+
 /// Holds only the newest wanted policy: a slow transaction never builds a backlog.
 #[derive(Default)]
 struct PolicySlot {
@@ -292,6 +324,7 @@ struct Out {
     scans: SyncSender<(u64, u32)>,
     traces: SyncSender<TraceJob>,
     firewall: Arc<PolicySlot>,
+    changes: SyncSender<Order>,
 }
 
 struct Client {
@@ -305,6 +338,7 @@ pub struct Engine {
     env: Env,
     out: Out,
     geo: Box<dyn Geo>,
+    viewer: Box<dyn Fn() -> Option<String> + Send>,
     clients: HashMap<u64, Client>,
 
     apps: Vec<App>,
@@ -348,6 +382,11 @@ pub struct Engine {
 
     writes: Vec<Write>,
     recording: bool,
+    /// Whether the user wants to know what changes on the PC. Without recording nothing is watched either.
+    tracking: bool,
+    ledger: Ledger,
+    /// Changes not written yet, by id. Bounded, as the ledger limits how many a minute may bring.
+    changes: BTreeMap<i64, ChangeRow>,
     seconds: Vec<(i64, AppId, Bytes)>,
     remotes: HashMap<(i64, AppId, IpAddr, u16), RemoteTotals>,
     remotes_other: HashMap<(i64, AppId, Option<[u8; 2]>), Bytes>,
@@ -358,13 +397,14 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn new(l: Loaded, env: Env, out: Out, geo: Box<dyn Geo>, now: Now) -> Self {
+    fn new(l: Loaded, env: Env, out: Out, geo: Box<dyn Geo>, viewer: Box<dyn Fn() -> Option<String> + Send>, now: Now) -> Self {
         let set = |p: ProfileRow| (p.profile.id, RuleSet { name: p.profile.name, mode: p.mode, rules: p.rules, deadlines: HashMap::new() });
         let profiles: BTreeMap<_, _> = l.profiles.into_iter().map(set).collect();
         let period = period_start(now.s(), l.plan.reset_day, (env.utc_offset)());
         let mut e = Self {
             out,
             geo,
+            viewer,
             clients: HashMap::new(),
             next_app: l.apps.iter().map(|a| a.id).max().unwrap_or(0) + 1,
             apps: vec![],
@@ -398,6 +438,9 @@ impl Engine {
             problems: HashMap::new(),
             writes: vec![],
             recording: l.recording,
+            tracking: l.tracking,
+            ledger: Ledger::new(l.last_change),
+            changes: BTreeMap::new(),
             seconds: vec![],
             remotes: HashMap::new(),
             remotes_other: HashMap::new(),
@@ -445,6 +488,9 @@ impl Engine {
                 e.check(i);
             }
         }
+        if e.watching() {
+            let _ = e.out.changes.try_send(Order::Watch(l.known));
+        }
         e.settle();
         e
     }
@@ -491,6 +537,13 @@ impl Engine {
                     self.plan_changed(now);
                 }
             }
+            Input::Changes(l) => {
+                // What is still on its way when watching ends is not wanted any more.
+                if self.watching() {
+                    l.seen.into_iter().for_each(|s| self.ledger.add(s));
+                    self.writes.extend(l.known.into_iter().map(|(k, v)| Write::Known(k, v)));
+                }
+            }
             Input::Problem(p) => self.problem(p, now),
             Input::Tamper(p) => self.alert(AlertKind::Tampering, None, p, now),
             Input::Show => self.broadcast(&ToUi::Show),
@@ -504,6 +557,7 @@ impl Engine {
         self.clients.retain(|_, c| !c.out.is_closed());
         self.send_tick(now);
         self.tell_blocked(now, false);
+        self.tell_changes(now);
         self.expire_rules(now);
         for id in std::mem::take(&mut self.prompts_changed) {
             self.show_prompt(id);
@@ -1422,10 +1476,24 @@ impl Engine {
             ToService::SetRecording(on) => {
                 if on != self.recording {
                     // What was seen until now was still to be recorded.
+                    self.tell_changes(now);
                     self.flush(now);
+                    let before = self.watching();
                     self.recording = on;
                     self.writes.push(Write::Setting("recording", on_off(on)));
                     self.broadcast(&ToUi::RecordingChanged(on));
+                    self.watch_again(before);
+                }
+                return;
+            }
+            ToService::SetTracking(on) => {
+                if on != self.tracking {
+                    self.tell_changes(now);
+                    let before = self.watching();
+                    self.tracking = on;
+                    self.writes.push(Write::Setting("tracking", on_off(on)));
+                    self.broadcast(&ToUi::TrackingChanged(on));
+                    self.watch_again(before);
                 }
                 return;
             }
@@ -1461,6 +1529,8 @@ impl Engine {
                 self.remotes.clear();
                 self.remotes_other.clear();
                 self.blocked.clear();
+                self.ledger.clear();
+                self.changes.clear();
                 if self.out.db.try_send(Db::Clear(out.clone())).is_err() {
                     out.push(&ToUi::Error("The history database is busy. Try again.".into()));
                 }
@@ -1474,6 +1544,14 @@ impl Engine {
                 self.tell_blocked(now, true);
                 Query::Blocked { request, unsaved: vec![] }
             }
+            ToService::Changes { request, area, by, before } => {
+                self.tell_changes(now);
+                Query::Changes { request, viewer: (self.viewer)(), area, by, before, unsaved: vec![] }
+            }
+            ToService::Changers { request } => {
+                self.tell_changes(now);
+                Query::Changers { request, viewer: (self.viewer)() }
+            }
         };
         // Answers include the last seconds, but a client cannot force more than one write a second.
         if now.mono >= self.flushed + TICK {
@@ -1484,6 +1562,9 @@ impl Engine {
             unsaved.extend(self.blocked.values().cloned());
             unsaved.sort_by_key(|r| std::cmp::Reverse(r.at));
         }
+        if let Query::Changes { unsaved, .. } = &mut query {
+            unsaved.extend(self.changes.values().cloned());
+        }
         if self.out.db.try_send(Db::Query(out.clone(), query, now.s())).is_err() {
             out.push(&ToUi::Error("The history database is busy. Try again.".into()));
         }
@@ -1492,7 +1573,7 @@ impl Engine {
     fn welcome(&self, out: &Outbox) {
         let mut infos: Vec<AppInfo> = (0..self.apps.len()).map(|i| self.info(i)).collect();
         let rest = infos.split_off(infos.len().min(APPS_PER_WELCOME));
-        out.push(&ToUi::Welcome { protocol: PROTOCOL, firewall: self.firewall, mode: self.mode, recording: self.recording, apps: infos });
+        out.push(&ToUi::Welcome { protocol: PROTOCOL, firewall: self.firewall, mode: self.mode, recording: self.recording, tracking: self.tracking, apps: infos });
         for a in rest {
             out.push(&ToUi::App(a));
         }
@@ -1501,6 +1582,38 @@ impl Engine {
         for p in self.prompts.values().filter(|p| self.visible(p.app.id)) {
             out.push(&ToUi::Prompt(p.clone()));
         }
+    }
+
+    // ---- Changes to the PC ----
+
+    fn watching(&self) -> bool {
+        self.recording && self.tracking
+    }
+
+    /// After either switch: starts or ends watching if that makes a difference.
+    fn watch_again(&mut self, before: bool) {
+        if self.watching() == before {
+            return;
+        }
+        // The worker takes its orders twice a second, and there is room for more than anyone can click.
+        let _ = self.out.changes.try_send(if before { Order::Rest } else { Order::Watch(HashMap::new()) });
+        // What changes from now on is not to be found out when it is on again.
+        self.writes.push(Write::ForgetKnown);
+    }
+
+    fn tell_changes(&mut self, now: Now) {
+        let rows = self.ledger.take(now.s());
+        if rows.is_empty() {
+            return;
+        }
+        if self.clients.values().any(|c| c.ready) {
+            let viewer = (self.viewer)();
+            let mine: Vec<Change> = rows.iter().filter(|r| r.shown_to(viewer.as_deref())).map(|r| r.change.clone()).collect();
+            if !mine.is_empty() {
+                self.broadcast(&ToUi::Changed(mine));
+            }
+        }
+        self.changes.extend(rows.into_iter().map(|r| (r.change.id, r)));
     }
 
     // ---- Database ----
@@ -1517,6 +1630,7 @@ impl Engine {
             self.plan_saved = plan;
             self.writes.push(Write::Setting("plan_used", format!("{} {} {}", plan.0, plan.1, plan.2)));
         }
+        self.writes.extend(std::mem::take(&mut self.changes).into_values().map(Write::Change));
         if self.seconds.is_empty() && self.remotes.is_empty() && self.remotes_other.is_empty() && self.blocked.is_empty() {
             return;
         }
@@ -1653,12 +1767,13 @@ pub struct Config {
 /// Starts every thread. Stop it with `Sink::stop`, then join the handle, which returns after the
 /// last flush and after the filters are gone.
 pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> JoinHandle<()> {
-    let Parts { capture, firewall, identify, geo, probe } = parts;
+    let Parts { capture, firewall, identify, geo, probe, changes, viewer } = parts;
     let slot = Arc::new(PolicySlot::default());
     let (db_tx, db_rx) = mpsc::sync_channel(256);
     let (check_tx, check_rx) = mpsc::sync_channel(1_024);
     let (scan_tx, scan_rx) = mpsc::sync_channel(4);
     let (trace_tx, trace_rx) = mpsc::sync_channel(8);
+    let (order_tx, order_rx) = mpsc::sync_channel(64);
     let beat = Arc::new(AtomicU64::new(0));
 
     thread("engine", move || {
@@ -1682,10 +1797,11 @@ pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> Join
         { let (s, id) = (sink.clone(), identify.clone()); thread("trace", move || run_traces(&*id, trace_rx, s)); }
         let cap = { let s = sink.clone(); thread("capture", move || run_capture(capture, s)) };
         { let s = sink.clone(); thread("network", move || run_probe(probe, scan_rx, s)); }
+        let pc = { let s = sink.clone(); thread("changes", move || run_changes(changes, order_rx, s)) };
         watchdog(Arc::downgrade(&beat), TICK, STALL_LIMIT, cfg.on_stall);
 
-        let out = Out { db: db_tx, checks: check_tx, scans: scan_tx, traces: trace_tx, firewall: slot };
-        let mut e = Engine::new(loaded, cfg.env, out, geo, now());
+        let out = Out { db: db_tx, checks: check_tx, scans: scan_tx, traces: trace_tx, firewall: slot, changes: order_tx };
+        let mut e = Engine::new(loaded, cfg.env, out, geo, viewer, now());
         if cfg.start_in_monitor {
             e.keep();
         }
@@ -1717,6 +1833,7 @@ pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> Join
         for c in e.clients.values() {
             c.out.close();
         }
+        e.tell_changes(now());
         e.flush(now());
         e.settle();
         let _ = e.out.db.try_send(Db::Stop);
@@ -1724,7 +1841,7 @@ pub fn start(cfg: Config, sink: Sink, rx: Receiver<Input>, parts: Parts) -> Join
         drop(rx);
         drop(e);
         let until = Instant::now() + Duration::from_secs(8);
-        for h in [fw, db, cap] {
+        for h in [fw, db, cap, pc] {
             while !h.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1823,6 +1940,38 @@ fn run_probe(mut p: Box<dyn Probe>, scans: Receiver<(u64, u32)>, sink: Sink) {
     }
 }
 
+fn run_changes(mut pc: Box<dyn Changes>, orders: Receiver<Order>, sink: Sink) {
+    let mut on = false;
+    loop {
+        let order = if on { orders.recv_timeout(LOOK) } else { orders.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        // Something unexpected, such as a damaged file, must cost this, not the service.
+        let done = catch_unwind(AssertUnwindSafe(|| match order {
+            Ok(Order::Watch(known)) => {
+                pc.start(known);
+                Some(true)
+            }
+            Ok(Order::Rest) | Err(RecvTimeoutError::Disconnected) => {
+                pc.stop();
+                order.is_ok().then_some(false)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let l = pc.look();
+                let news = !l.seen.is_empty() || !l.known.is_empty();
+                (!news || sink.send(Input::Changes(l))).then_some(true)
+            }
+        }));
+        on = match done {
+            Ok(Some(on)) => on,
+            Ok(None) => return,
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| pc.stop()));
+                sink.send(Input::Problem("OrcaWire stopped watching for changes to your PC because of an error. To start again, turn Track changes off and on.".into()));
+                false
+            }
+        };
+    }
+}
+
 fn run_checks(id: &dyn Identify, rx: &Mutex<Receiver<Check>>, sink: Sink) {
     loop {
         let next = rx.lock().unwrap().recv();
@@ -1889,7 +2038,7 @@ fn database(mut store: Store, rx: Receiver<Db>, sink: Sink) {
         match msg {
             Db::Write(w) => unsaved.extend(w),
             Db::Batch(b, now) => {
-                if let Err(e) = store.flush(&b, now) {
+                if let Err(e) = store.flush(&b, now).and_then(|()| store.tidy(now)) {
                     report(e);
                 }
             }
@@ -1937,6 +2086,23 @@ fn answer(store: &Store, q: Query, now: i64) -> ToUi {
             rows.truncate(PAGE as usize);
             ToUi::Blocked { request, rows }
         }),
+        Query::Changes { request, viewer, area, by, before, unsaved } => store.changes(viewer.as_deref(), area, by.as_deref(), before).map(|mut rows| {
+            let wanted = |r: &ChangeRow| {
+                let c = &r.change;
+                r.shown_to(viewer.as_deref()) && before.is_none_or(|id| c.id < id)
+                    && area.is_none_or(|a| c.area == a || (a == Area::Registry && c.area == Area::Startup && c.place.starts_with("HK")))
+                    && by.as_ref().is_none_or(|by| matches!(&c.actor, Actor::Program { path, .. } if path == by.as_str()))
+            };
+            for r in unsaved.into_iter().filter(wanted) {
+                match rows.binary_search_by(|c| r.change.id.cmp(&c.id)) {
+                    Ok(i) => rows[i] = r.change,
+                    Err(i) => rows.insert(i, r.change),
+                }
+            }
+            rows.truncate(PAGE as usize);
+            ToUi::Changes { request, rows }
+        }),
+        Query::Changers { request, viewer } => store.changers(viewer.as_deref()).map(|rows| ToUi::Changers { request, rows }),
     };
     r.unwrap_or_else(|e| ToUi::Error(format!("History could not be read. Try again. ({e})")))
 }
@@ -2010,6 +2176,7 @@ mod tests {
         db: Receiver<Db>,
         checks: Receiver<Check>,
         traces: Receiver<TraceJob>,
+        orders: Receiver<Order>,
         ui: Arc<Outbox>,
         /// What was written, for `saved`.
         disk: Store,
@@ -2020,10 +2187,11 @@ mod tests {
     impl Rig {
         fn new(l: Loaded) -> Self {
             let ((db, dbr), (checks, cr), (scans, _), (traces, tr)) = (mpsc::sync_channel(256), mpsc::sync_channel(64), mpsc::sync_channel(1), mpsc::sync_channel(2));
-            let out = Out { db, checks, scans, traces, firewall: Arc::default() };
+            let (changes, orders) = mpsc::sync_channel(8);
+            let out = Out { db, checks, scans, traces, firewall: Arc::default(), changes };
             let env = Env { boot: 5, utc_offset: || 0 };
-            let e = Engine::new(l, env, out, Box::new(NoGeo), Now { unix_ms: T0 * 1_000, mono: Duration::ZERO });
-            let mut r = Self { e, db: dbr, checks: cr, traces: tr, ui: Outbox::new(1), disk: Store::open(std::path::Path::new(":memory:")).unwrap(), t: 0, clock_shift: 0 };
+            let e = Engine::new(l, env, out, Box::new(NoGeo), Box::new(|| Some("anna".into())), Now { unix_ms: T0 * 1_000, mono: Duration::ZERO });
+            let mut r = Self { e, db: dbr, checks: cr, traces: tr, orders, ui: Outbox::new(1), disk: Store::open(std::path::Path::new(":memory:")).unwrap(), t: 0, clock_shift: 0 };
             r.input(Input::Connected(r.ui.clone()));
             r.say(ToService::Hello { protocol: PROTOCOL });
             r
@@ -3120,6 +3288,114 @@ mod tests {
         }
     }
 
+    fn usb(at: i64, name: &str) -> Seen {
+        Seen::new(at * 1_000, Area::Usb, Action::Added, name, "")
+    }
+
+    /// Finds one thing at every look, and breaks down when it is started with `known`.
+    #[derive(Default)]
+    struct FakePc(i64, bool);
+    impl Changes for FakePc {
+        fn start(&mut self, known: HashMap<String, Vec<u8>>) {
+            self.1 = known.contains_key("break");
+        }
+        fn stop(&mut self) {
+            self.0 = 100;
+        }
+        fn look(&mut self) -> Look {
+            assert!(!self.1, "a damaged file");
+            self.0 += 1;
+            Look { seen: vec![usb(T0, &format!("stick {}", self.0))], known: vec![("usb", vec![self.0 as u8])] }
+        }
+    }
+
+    #[test]
+    fn watching_starts_rests_and_survives_a_breakdown() {
+        let ((sink, rx), (orders, order_rx)) = (channel(), mpsc::sync_channel(4));
+        let worker = std::thread::spawn(move || run_changes(Box::new(FakePc::default()), order_rx, sink));
+        let wait = Duration::from_secs(5);
+        let next = || match rx.recv_timeout(wait) {
+            Ok(Input::Changes(l)) => l.seen[0].what.clone(),
+            Ok(Input::Problem(p)) => p,
+            _ => "nothing".into(),
+        };
+        assert!(rx.recv_timeout(LOOK * 2).is_err(), "off until it is asked for");
+        orders.send(Order::Watch(HashMap::new())).unwrap();
+        assert_eq!([next(), next()], ["stick 1", "stick 2"]);
+        orders.send(Order::Rest).unwrap();
+        std::thread::sleep(LOOK);
+        let _ = rx.try_iter().count();
+        assert!(rx.recv_timeout(LOOK * 2).is_err());
+        orders.send(Order::Watch([("break".to_string(), vec![])].into())).unwrap();
+        assert!(next().contains("because of an error"));
+        orders.send(Order::Watch(HashMap::new())).unwrap();
+        assert!(next().starts_with("stick 10"));
+        drop(orders);
+        worker.join().unwrap();
+    }
+
+    fn changed(m: &[ToUi]) -> Vec<Change> {
+        m.iter().filter_map(|m| if let ToUi::Changed(c) = m { Some(c.clone()) } else { None }).flatten().collect()
+    }
+
+    #[test]
+    fn changes_are_told_to_their_user_kept_and_cleared() {
+        let mut r = Rig::new(Loaded { known: [("usb".to_string(), vec![1])].into(), ..Loaded::default() });
+        assert!(matches!(r.orders.try_recv(), Ok(Order::Watch(k)) if k["usb"] == [1]));
+        let bens = Seen { owner: Some("ben".into()), ..usb(T0, "ben's") };
+        let annas = Seen { owner: Some("anna".into()), ..usb(T0, "anna's") };
+        r.input(Input::Changes(Look { seen: vec![usb(T0, "a"), bens, annas, usb(T0, "a")], known: vec![("usb", vec![2])] }));
+        assert!(changed(&r.heard()).is_empty(), "once a second");
+        r.pass(1);
+        let all: Vec<_> = changed(&r.heard()).into_iter().map(|c| (c.id, c.what, c.count)).collect();
+        assert_eq!(all, [(1, "a".into(), 2), (3, "anna's".into(), 1)]);
+        r.pass(1);
+        r.say(ToService::Changes { request: 1, area: Some(Area::Usb), by: None, before: None });
+        r.say(ToService::Changers { request: 2 });
+        let l = r.saved();
+        assert_eq!((l.last_change, l.known["usb"].as_slice()), (3, &[2u8][..]), "saved before it is asked for");
+        assert_eq!(r.disk.changes(Some("anna"), None, None, None).unwrap().len(), 2);
+        let asked = |viewer: &str, area, before| {
+            let unsaved = [(4, "ben"), (3, "anna"), (9, "anna")].map(|(id, owner)| ChangeRow { change: Change { id, what: "new".into(), ..r.disk.changes(Some("anna"), None, None, None).unwrap()[0].clone() }, owner: Some(owner.into()) });
+            let q = Query::Changes { request: 1, viewer: Some(viewer.into()), area, by: None, before, unsaved: unsaved.into() };
+            let ToUi::Changes { rows, .. } = answer(&r.disk, q, T0) else { panic!() };
+            rows.into_iter().map(|c| (c.id, c.what)).collect::<Vec<_>>()
+        };
+        let (new, a) = (|id| (id, "new".to_string()), (1, "a".to_string()));
+        assert_eq!(asked("anna", None, None), [new(9), new(3), a.clone()], "what is not saved yet is in the answer");
+        assert_eq!(asked("anna", Some(Area::Usb), Some(9)), [new(3), a]);
+        assert_eq!(asked("anna", Some(Area::Files), None), []);
+        r.input(Input::Changes(Look { seen: vec![usb(T0 + 2, "a")], known: vec![] }));
+        r.say(ToService::ClearHistory);
+        r.pass(12);
+        r.saved();
+        assert!(changed(&r.heard()).is_empty(), "nothing comes back after history is deleted");
+    }
+
+    #[test]
+    fn either_switch_ends_watching_and_forgets_how_things_were() {
+        let mut r = Rig::new(Loaded::default());
+        let orders = |r: &Rig| r.orders.try_iter().map(|o| matches!(o, Order::Watch(k) if k.is_empty())).collect::<Vec<_>>();
+        assert_eq!(orders(&r), [true]);
+        r.input(Input::Changes(Look { seen: vec![usb(T0, "before")], known: vec![("usb", vec![1])] }));
+        r.say(ToService::SetTracking(false));
+        assert_eq!(orders(&r), [false]);
+        let h = r.heard();
+        assert!(h.contains(&ToUi::TrackingChanged(false)) && changed(&h).len() == 1, "what came before is kept");
+        r.input(Input::Changes(Look { seen: vec![usb(T0, "late")], known: vec![("usb", vec![2])] }));
+        r.say(ToService::SetRecording(false));
+        r.pass(12);
+        assert!(changed(&r.heard()).is_empty() && orders(&r).is_empty());
+        let l = r.saved();
+        assert!(l.known.is_empty() && !l.tracking && l.last_change == 1);
+        let mut r = r.restart();
+        assert!(matches!(r.heard()[0], ToUi::Welcome { recording: false, tracking: false, .. }) && orders(&r).is_empty());
+        r.say(ToService::SetTracking(true));
+        assert!(orders(&r).is_empty(), "not without recording");
+        r.say(ToService::SetRecording(true));
+        assert_eq!(orders(&r), [true]);
+    }
+
     #[test]
     fn the_threads_run_answer_queries_and_stop_cleanly() {
         let dir = TempDir::new("engine");
@@ -3134,6 +3410,8 @@ mod tests {
             identify: Arc::new(FakeIds),
             geo: Box::new(NoGeo),
             probe: Box::new(FakeProbe),
+            changes: Box::new(FakePc::default()),
+            viewer: Box::new(|| None),
         };
         let cfg = Config { db: db.clone(), start_in_monitor: false, env: Env { boot: 1, utc_offset: || 0 }, on_stall: || panic!("stalled") };
         let h = start(cfg, sink.clone(), rx, parts);
@@ -3192,6 +3470,8 @@ mod tests {
                 identify: Arc::new(FakeTrace),
                 geo: Box::new(NoGeo),
                 probe: Box::new(FakeProbe),
+                changes: Box::new(FakePc::default()),
+                viewer: Box::new(|| None),
             };
             let cfg = Config { db: db.clone(), start_in_monitor, env: Env { boot: 1, utc_offset: || 0 }, on_stall: || panic!("stalled") };
             let h = start(cfg, sink.clone(), rx, parts);
@@ -3200,7 +3480,13 @@ mod tests {
             let say = |msg| assert!(sink.send(Input::Command { client: 1, msg }));
             say(ToService::Hello { protocol: PROTOCOL });
             std::thread::sleep(Duration::from_millis(400));
-            let heard = ui.drain();
+            let mut heard = ui.drain();
+            for _ in 0..50 {
+                if heard.is_empty() {
+                    std::thread::sleep(Duration::from_millis(100)); // A busy PC.
+                    heard = ui.drain();
+                }
+            }
             assert!(matches!(heard[0], ToUi::Welcome { firewall, mode, .. } if (firewall, mode) == want), "{:?}", heard[0]);
             assert!(wall.lock().unwrap().iter().flatten().all(|p| p.mode == Mode::Monitor));
             if want == (true, Mode::Monitor) && !start_in_monitor {

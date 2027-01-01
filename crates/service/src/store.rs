@@ -1,6 +1,7 @@
 //! What OrcaWire remembers besides the waterline: apps, profiles and their rules, prompts, alerts, blocked connections,
 //! hourly usage per remote, devices and settings. One connection, shared with `history`, owned by
 //! the database thread.
+use crate::changes::Row as ChangeRow;
 use crate::history::History;
 use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 use std::collections::HashMap;
@@ -17,6 +18,10 @@ const REMOTES_PER_HOUR: i64 = 2_000;
 const MAX_REMOTE_ROWS: i64 = 500_000;
 const MAX_ALERTS: i64 = 5_000;
 const MAX_BLOCKED: i64 = 5_000;
+const CHANGES_KEEP: i64 = 90 * 86_400;
+/// Files change more than everything else together.
+const MAX_FILE_CHANGES: i64 = 20_000;
+const MAX_OTHER_CHANGES: i64 = 5_000;
 pub const PAGE: i64 = 500;
 /// Apps named in one usage row.
 const APPS_PER_ROW: usize = 8;
@@ -118,6 +123,11 @@ pub enum Write {
     AlertsRead,
     Setting(&'static str, String),
     Device(Device),
+    Change(ChangeRow),
+    /// The last reading of one kind, to compare with after a restart.
+    Known(&'static str, Vec<u8>),
+    /// Watching ended, so what changes from now on is not to be found out later.
+    ForgetKnown,
 }
 
 pub struct RemoteUse {
@@ -147,6 +157,7 @@ pub struct ProfileRow {
 pub struct Loaded {
     pub firewall: bool,
     pub recording: bool,
+    pub tracking: bool,
     /// Never empty, and `current` is one of them.
     pub profiles: Vec<ProfileRow>,
     pub current: ProfileId,
@@ -157,6 +168,9 @@ pub struct Loaded {
     pub prompts: Vec<Prompt>,
     pub devices: Vec<Device>,
     pub last_alert: i64,
+    pub last_change: i64,
+    /// By kind, as written with `Write::Known`.
+    pub known: HashMap<String, Vec<u8>>,
     /// Set when the settings could not be used. The mode is then Monitor.
     pub problem: Option<String>,
 }
@@ -166,6 +180,7 @@ impl Default for Loaded {
         Self {
             firewall: true,
             recording: true,
+            tracking: true,
             profiles: vec![ProfileRow { profile: Profile { id: FIRST_PROFILE, name: "Default".into() }, mode: Mode::Monitor, rules: HashMap::new() }],
             current: FIRST_PROFILE,
             plan: Plan { limit: 0, reset_day: 1 },
@@ -174,6 +189,8 @@ impl Default for Loaded {
             prompts: vec![],
             devices: vec![],
             last_alert: 0,
+            last_change: 0,
+            known: HashMap::new(),
             problem: None,
         }
     }
@@ -183,6 +200,8 @@ pub struct Store {
     pub history: History,
     /// (hour, distinct remotes already stored for it)
     hour_rows: (i64, i64),
+    /// When old changes were last removed.
+    trimmed: i64,
 }
 
 impl Store {
@@ -252,6 +271,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS remote(at INTEGER, app INTEGER, addr TEXT, port INTEGER, country TEXT, host TEXT,
                 down INTEGER NOT NULL, up INTEGER NOT NULL, PRIMARY KEY(at, app, addr, port, country)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS device(mac BLOB PRIMARY KEY, addr TEXT NOT NULL, name TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS change(id INTEGER PRIMARY KEY, first INTEGER NOT NULL, last INTEGER NOT NULL, count INTEGER NOT NULL,
+                area INTEGER NOT NULL, action INTEGER NOT NULL, what TEXT NOT NULL, place TEXT NOT NULL, old TEXT, new TEXT,
+                actor INTEGER NOT NULL, name TEXT, path TEXT, earlier INTEGER NOT NULL, many INTEGER NOT NULL, owner TEXT);
+             CREATE INDEX IF NOT EXISTS change_area ON change(area, id);
+             CREATE TABLE IF NOT EXISTS known(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
              INSERT INTO profile SELECT {FIRST_PROFILE}, 'Default', COALESCE((SELECT v FROM setting WHERE k='mode'), 'monitor') WHERE NOT EXISTS(SELECT 1 FROM profile);
              DELETE FROM setting WHERE k='mode';
              PRAGMA user_version={SCHEMA};"
@@ -260,7 +284,7 @@ impl Store {
             tx.execute_batch(&format!("INSERT INTO rule SELECT {FIRST_PROFILE}, k, rule, expires, boot, base FROM rule_1; DROP TABLE rule_1;"))?;
         }
         tx.commit()?;
-        Ok(Self { history, hour_rows: (0, 0) })
+        Ok(Self { history, hour_rows: (0, 0), trimmed: 0 })
     }
 
     pub fn load(&self) -> Result<Loaded> {
@@ -300,7 +324,7 @@ impl Store {
             }
         }
         let on = |k: &str| l.settings.get(k).map(String::as_str) != Some("off");
-        (l.firewall, l.recording) = (on("firewall"), on("recording"));
+        (l.firewall, l.recording, l.tracking) = (on("firewall"), on("recording"), on("tracking"));
         match l.settings.get("profile").and_then(|p| p.parse().ok()) {
             Some(id) if l.profiles.iter().any(|p| p.profile.id == id) => l.current = id,
             None if l.profiles.iter().any(|p| p.profile.id == l.current) => {}
@@ -322,6 +346,8 @@ impl Store {
             .query_map([], |r| Ok(Device { addr: addr(r.get(0)?), mac: r.get(1)?, name: r.get(2)?, first_seen: r.get(3)?, last_seen: r.get(4)? }))?
             .collect::<Result<_>>()?;
         l.last_alert = db.query_row("SELECT COALESCE(MAX(id),0) FROM alert", [], |r| r.get(0))?;
+        l.last_change = db.query_row("SELECT COALESCE(MAX(id),0) FROM change", [], |r| r.get(0))?;
+        l.known = db.prepare("SELECT k, v FROM known")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
         if let Some((limit, day)) = l.settings.get("plan").and_then(|p| p.split_once(' ')) {
             if let (Ok(limit), Ok(day)) = (limit.parse(), day.parse::<u8>()) {
                 l.plan = Plan { limit, reset_day: day.clamp(1, 28) };
@@ -332,6 +358,10 @@ impl Store {
 
     /// All or nothing, so a failed set can be retried whole.
     pub fn apply(&mut self, writes: &[Write]) -> Result<()> {
+        let newest = writes.iter().filter_map(|w| if let Write::Change(r) = w { Some(r.change.last) } else { None }).max();
+        if let Some(at) = newest {
+            self.tidy(at)?;
+        }
         let tx = self.history.db.transaction()?;
         for w in writes {
             match w {
@@ -365,9 +395,42 @@ impl Store {
                 Write::Device(d) => tx
                     .prepare_cached("INSERT OR REPLACE INTO device VALUES(?1,?2,?3,?4,?5)")?
                     .execute(params![d.mac, d.addr.to_string(), d.name, d.first_seen, d.last_seen])?,
+                Write::Change(ChangeRow { change: c, owner }) => {
+                    let (actor, name, path) = match &c.actor {
+                        Actor::Program { name, path } => (0, Some(name), Some(path)),
+                        Actor::Ended => (1, None, None),
+                        Actor::Unknown => (2, None, None),
+                        Actor::NotReported => (3, None, None),
+                    };
+                    tx.prepare_cached("INSERT OR REPLACE INTO change VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)")?.execute(params![
+                        c.id, c.first, c.last, c.count, c.area as i64, c.action as i64, c.what, c.place, c.before, c.after, actor, name, path, c.earlier, c.many, owner
+                    ])?
+                }
+                Write::Known(k, v) => tx.execute("INSERT OR REPLACE INTO known VALUES(?1,?2)", params![k, v])?,
+                Write::ForgetKnown => tx.execute("DELETE FROM known", [])?,
             };
         }
         tx.commit()
+    }
+
+    /// Removes old changes, at most once an hour. Not at the start, which the firewall rules wait for.
+    pub fn tidy(&mut self, now: i64) -> Result<()> {
+        if (now - self.trimmed).abs() < HOUR { Ok(()) } else { self.trim_changes(now) }
+    }
+
+    fn trim_changes(&mut self, now: i64) -> Result<()> {
+        let tx = self.history.db.transaction()?;
+        tx.execute("DELETE FROM change WHERE last < ?1", [now - CHANGES_KEEP])?;
+        for area in Area::ALL {
+            let most = if area == Area::Files { MAX_FILE_CHANGES } else { MAX_OTHER_CHANGES };
+            tx.execute(
+                "DELETE FROM change WHERE area=?1 AND id <= (SELECT id FROM change WHERE area=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![area as i64, most],
+            )?;
+        }
+        tx.commit()?;
+        self.trimmed = now;
+        Ok(())
     }
 
     pub fn flush(&mut self, batch: &Batch, now: i64) -> Result<()> {
@@ -513,13 +576,74 @@ impl Store {
         rows.collect()
     }
 
-    /// Removes traffic, remotes, blocked connections and alerts, and gives the space back.
+    /// Newest first, without what belongs to users other than `viewer`. `before` is an id, for paging.
+    pub fn changes(&self, viewer: Option<&str>, area: Option<Area>, by: Option<&str>, before: Option<i64>) -> Result<Vec<Change>> {
+        let area = match area {
+            // A startup entry in the registry is both.
+            Some(Area::Registry) => format!("(area={} OR (area={} AND place LIKE 'HK%'))", Area::Registry as i64, Area::Startup as i64),
+            Some(a) => format!("area={}", a as i64),
+            None => "1".into(),
+        };
+        let mut q = self.history.db.prepare_cached(&format!(
+            "SELECT id, first, last, count, area, action, what, place, old, new, actor, name, path, earlier, many FROM change
+             WHERE {area} AND (owner IS NULL OR owner=?1) AND (?2 IS NULL OR path=?2) AND (?3 IS NULL OR id < ?3) ORDER BY id DESC LIMIT {PAGE}"
+        ))?;
+        let rows = q.query_map(params![viewer, by, before], |r| {
+            let actor = match r.get(10)? {
+                0i64 => Actor::Program { name: r.get(11)?, path: r.get(12)? },
+                1 => Actor::Ended,
+                2 => Actor::Unknown,
+                3 => Actor::NotReported,
+                n => return Err(rusqlite::Error::IntegralValueOutOfRange(10, n)),
+            };
+            Ok(Change {
+                id: r.get(0)?,
+                first: r.get(1)?,
+                last: r.get(2)?,
+                count: r.get(3)?,
+                area: numbered(&Area::ALL, 4, r.get(4)?)?,
+                action: numbered(&Action::ALL, 5, r.get(5)?)?,
+                what: r.get(6)?,
+                place: r.get(7)?,
+                before: r.get(8)?,
+                after: r.get(9)?,
+                actor,
+                earlier: r.get(13)?,
+                many: r.get(14)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Programs that changed something, by when they last did.
+    pub fn changers(&self, viewer: Option<&str>) -> Result<Vec<Changer>> {
+        let mut q = self.history.db.prepare_cached(
+            "SELECT path, MAX(name), area, SUM(count), MAX(last) FROM change WHERE path IS NOT NULL AND (owner IS NULL OR owner=?1) GROUP BY path, area ORDER BY path, area",
+        )?;
+        let mut rows = q.query([viewer])?;
+        let mut out: Vec<Changer> = vec![];
+        while let Some(r) = rows.next()? {
+            let (path, name, area, n, last): (String, String, i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            if out.last().is_none_or(|c| c.path != path) {
+                out.push(Changer { name, path, last, counts: vec![] });
+            }
+            if let Some(c) = out.last_mut() {
+                c.last = c.last.max(last);
+                c.counts.push((numbered(&Area::ALL, 2, area)?, n as u64));
+            }
+        }
+        out.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.path.cmp(&b.path)));
+        out.truncate(PAGE as usize);
+        Ok(out)
+    }
+
+    /// Removes traffic, remotes, blocked connections, alerts and changes, and gives the space back.
     /// Apps, rules, devices and settings stay.
     pub fn clear(&mut self) -> Result<()> {
         self.history.clear()?;
         self.hour_rows = (0, 0);
         let db = &self.history.db;
-        db.execute_batch("BEGIN; DELETE FROM remote; DELETE FROM blocked; DELETE FROM alert; COMMIT;")?;
+        db.execute_batch("BEGIN; DELETE FROM remote; DELETE FROM blocked; DELETE FROM alert; DELETE FROM change; COMMIT;")?;
         db.execute_batch("VACUUM;")?;
         // The write-ahead log holds a copy of what was deleted until it is truncated.
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).optional()?;
@@ -560,6 +684,10 @@ fn mode_from(name: &str) -> Option<Mode> {
 
 fn rule_from(n: i64) -> Result<Rule> {
     [Rule::Unset, Rule::Allow, Rule::Block].into_iter().find(|r| *r as i64 == n).ok_or(rusqlite::Error::IntegralValueOutOfRange(0, n))
+}
+
+fn numbered<T: Copy>(all: &[T], column: usize, n: i64) -> Result<T> {
+    usize::try_from(n).ok().and_then(|i| all.get(i).copied()).ok_or(rusqlite::Error::IntegralValueOutOfRange(column, n))
 }
 
 fn kind_from(n: i64) -> Result<AlertKind> {
@@ -651,6 +779,59 @@ pub(crate) mod tests {
         assert_eq!((l.profiles[0].mode, l.plan, l.last_alert), (Mode::Ask, Plan { limit: 1000, reset_day: 28 }, 1));
         assert_eq!(s.alerts(None).unwrap(), [alert]);
         assert!(s.alerts(Some(1)).unwrap().is_empty());
+    }
+
+    fn change(id: i64, area: Area, path: Option<&str>, owner: Option<&str>) -> ChangeRow {
+        let actor = path.map_or(Actor::Unknown, |p| Actor::Program { name: p.to_uppercase(), path: p.into() });
+        let change = Change {
+            id, first: NOW, last: NOW + id, count: 2, area, action: Action::Renamed, what: format!("w{id}"), place: "p".into(),
+            before: Some("b".into()), after: None, actor, earlier: id == 1, many: id == 2,
+        };
+        ChangeRow { change, owner: owner.map(Into::into) }
+    }
+
+    #[test]
+    fn changes_are_kept_shown_to_their_user_and_cleared() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        let rows = [
+            change(1, Area::Files, Some("a"), Some("anna")),
+            change(2, Area::Files, None, None),
+            change(3, Area::Registry, Some("a"), None),
+            change(4, Area::Usb, Some("b"), Some("ben")),
+        ];
+        s.apply(&rows.clone().map(Write::Change)).unwrap();
+        s.apply(&[Write::Known("usb", vec![1, 2]), Write::Setting("tracking", "off".into())]).unwrap();
+        let ids = |v: Vec<Change>| v.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(s.changes(Some("anna"), None, None, None).unwrap(), [2, 1, 0].map(|i| rows[i].change.clone()));
+        assert_eq!(ids(s.changes(None, None, None, None).unwrap()), [3, 2], "nobody is signed in");
+        assert_eq!(ids(s.changes(Some("anna"), Some(Area::Files), None, None).unwrap()), [2, 1]);
+        assert_eq!(ids(s.changes(Some("anna"), None, Some("a"), Some(3)).unwrap()), [1]);
+        let by = s.changers(Some("anna")).unwrap();
+        assert_eq!(by, [Changer { name: "A".into(), path: "a".into(), last: NOW + 3, counts: vec![(Area::Files, 2), (Area::Registry, 2)] }]);
+        // The same id again is the same row, grown.
+        let mut grown = rows[0].clone();
+        grown.change.count = 9;
+        s.apply(&[Write::Change(grown)]).unwrap();
+        assert_eq!(s.changes(Some("anna"), None, None, Some(2)).unwrap()[0].count, 9);
+        let l = s.load().unwrap();
+        assert_eq!((l.tracking, l.last_change, l.known["usb"].as_slice()), (false, 4, &[1u8, 2][..]));
+        s.clear().unwrap();
+        assert!(s.changes(Some("anna"), None, None, None).unwrap().is_empty());
+        s.apply(&[Write::ForgetKnown]).unwrap();
+        assert!(s.load().unwrap().known.is_empty());
+    }
+
+    #[test]
+    fn changes_are_limited_by_number_and_age() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        let many: Vec<_> = (1..=MAX_OTHER_CHANGES + 50).map(|i| Write::Change(change(i, Area::Usb, None, None))).collect();
+        s.apply(&many).unwrap();
+        s.apply(&[Write::Change(change(9_999, Area::Files, None, None))]).unwrap();
+        let count = |s: &Store| s.history.db.query_row("SELECT COUNT(*), MIN(id) FROM change", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        s.trim_changes(NOW).unwrap();
+        assert_eq!(count(&s), (MAX_OTHER_CHANGES + 1, 51));
+        s.trim_changes(NOW + CHANGES_KEEP + 9_000).unwrap();
+        assert_eq!(count(&s), (1, 9_999));
     }
 
     #[test]

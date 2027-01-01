@@ -58,7 +58,7 @@ impl Drop for Descriptor {
 }
 
 /// The account a token stands for, as text.
-fn user_of(token: HANDLE) -> windows::core::Result<String> {
+pub fn user_of(token: HANDLE) -> windows::core::Result<String> {
     // SAFETY: the buffer is aligned for pointers and as large as Windows is told; the text is freed once.
     unsafe {
         let (mut buf, mut n) = ([0u64; 32], 0);
@@ -411,7 +411,7 @@ mod tests {
                     Input::Tamper(_) => tampered = true,
                     Input::Command { msg: ToService::Hello { protocol }, .. } => {
                         assert_eq!(protocol, PROTOCOL);
-                        out.as_ref().unwrap().push(&ToUi::Welcome { protocol, firewall: true, mode: Mode::Monitor, recording: true, apps: vec![] });
+                        out.as_ref().unwrap().push(&ToUi::Welcome { protocol, firewall: true, mode: Mode::Monitor, recording: true, tracking: true, apps: vec![] });
                         return tampered || rx.recv_timeout(Duration::from_secs(4)).is_ok_and(|i| matches!(i, Input::Tamper(_)));
                     }
                     _ => {}

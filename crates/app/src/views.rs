@@ -68,6 +68,7 @@ impl Render for OrcaWire {
             .on_action(cx.listener(|w, _: &crate::Usage, _, cx| w.open(Page::Usage, cx)))
             .on_action(cx.listener(|w, _: &crate::Log, _, cx| w.open(Page::Log, cx)))
             .on_action(cx.listener(|w, _: &crate::Devices, _, cx| w.open(Page::Devices, cx)))
+            .on_action(cx.listener(|w, _: &crate::Theft, _, cx| w.open(Page::Theft, cx)))
             .on_action(cx.listener(|w, _: &crate::Settings, _, cx| w.open(Page::Settings, cx)))
             .on_action(cx.listener(|w, _: &crate::Find, win, cx| {
                 // The page's own search where it has one.
@@ -96,6 +97,7 @@ impl OrcaWire {
             Page::Usage => self.usage_page(t, window, cx),
             Page::Log => self.log_page(t, window, cx),
             Page::Devices => self.devices_page(t, window, cx),
+            Page::Theft => self.theft_page(t, window, cx),
             Page::Settings => self.settings_page(t, window, cx),
             Page::Traffic => div().into_any_element(),
         };
@@ -118,10 +120,12 @@ impl OrcaWire {
     pub fn title(&mut self, t: Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let running = self.service == Service::Running;
         let unread = self.alerts.iter().filter(|a| !a.read).count();
-        let nav = [(Page::Traffic, "Traffic"), (Page::Usage, "Usage"), (Page::Log, "Log"), (Page::Devices, "Devices"), (Page::Settings, "Settings")];
+        let nav = [(Page::Traffic, "Traffic"), (Page::Usage, "Usage"), (Page::Log, "Log"), (Page::Devices, "Devices"), (Page::Theft, "Anti-theft"), (Page::Settings, "Settings")];
+        // Without the name there is room for every page and every marker in the smallest window.
+        let wide = window.viewport_size().width >= px(1000.);
         let wire = glide::pages(self.page as usize, self.clicked, window, cx);
         div().size_full().flex().items_center().bg(t.bar)
-            .child(chrome::drag_area().h_full().pl(px(PAD)).pr(px(16.)).flex().items_center().gap(px(10.)).child(mark(36.)).child(div().font_weight(FontWeight::SEMIBOLD).child("OrcaWire")))
+            .child(chrome::drag_area().h_full().pl(px(PAD)).pr(px(16.)).flex().items_center().gap(px(10.)).child(mark(36.)).when(wide, |d| d.child(div().font_weight(FontWeight::SEMIBOLD).child("OrcaWire"))))
             .when(running, |d| d.children(nav.map(|(p, name)| tab(name, name, self.page == p, self.keys, t)
                 // Its room is always there, so an arriving entry doesn't move the pages after it.
                 .when(p == Page::Log, |d| d.pr(px(2.)).child(div().ml(px(6.)).w(px(24.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM)
@@ -131,7 +135,7 @@ impl OrcaWire {
                 .on_click(cx.listener(move |w, _, _, cx| w.click_page(p, cx))))))
             .child(chrome::drag_area().flex_1().min_w_0().overflow_hidden().h_full().flex().items_center().justify_end().gap(px(12.)).pr(px(12.))
                 .when(running, |d| d.children(self.markers(t)))
-                .when(self.demo && (self.recording || window.viewport_size().width >= px(1000.)), |d| d.child(small(t, "Sample data").flex_none())))
+                .when(self.demo && (self.recording || wide), |d| d.child(small(t, "Sample data").flex_none())))
             .children(self.waiting_note(t, cx))
             .child(chrome::controls(&t))
             .into_any_element()

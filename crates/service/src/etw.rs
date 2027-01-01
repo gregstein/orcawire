@@ -93,7 +93,7 @@ impl Trace {
             dns: Mutex::new(DnsQueue::default()),
             ended: AtomicBool::new(false),
         });
-        let session = open_session()?;
+        let session = open_session(SESSION)?;
         // From here on, dropping `trace` stops the session.
         let mut trace = Trace {
             session,
@@ -107,20 +107,8 @@ impl Trace {
         // Traffic is still worth counting without names.
         let _ = enable(session, &DNS_CLIENT, 0, &[DNS_ANSWERED]);
 
-        let mut name: Vec<u16> = unsafe { SESSION.as_wide() }.iter().copied().chain([0]).collect();
-        // SAFETY: an all-zero EVENT_TRACE_LOGFILEW is valid. `name` outlives OpenTraceW, and
-        // `shared` outlives the consumer because Drop joins the thread first.
-        let consumer = unsafe {
-            let mut log: EVENT_TRACE_LOGFILEW = zeroed();
-            log.LoggerName = PWSTR(name.as_mut_ptr());
-            log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-            log.Anonymous2.EventRecordCallback = Some(on_event);
-            log.Context = Arc::as_ptr(&trace.shared) as *mut c_void;
-            OpenTraceW(&mut log)
-        };
-        if consumer.Value == u64::MAX {
-            return Err(Error::from_win32());
-        }
+        // SAFETY: `shared` outlives the consumer because Drop joins the thread first.
+        let consumer = unsafe { listen(SESSION, Arc::as_ptr(&trace.shared) as *mut c_void, on_event)? };
         trace.consumer = consumer;
         let shared = trace.shared.clone();
         trace.thread = Some(
@@ -195,14 +183,7 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        // SAFETY: both handles came from StartTraceW and OpenTraceW and are closed once, here.
-        // Stopping the session and closing the consumer makes ProcessTrace return.
-        unsafe {
-            let _ = ControlTraceW(self.session, PCWSTR::null(), &mut Props::new().base, EVENT_TRACE_CONTROL_STOP);
-            if self.consumer.Value != u64::MAX {
-                let _ = CloseTrace(self.consumer);
-            }
-        }
+        close(self.session, self.consumer);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -232,18 +213,48 @@ impl Props {
     }
 }
 
-fn open_session() -> Result<CONTROLTRACE_HANDLE> {
+/// Opens the reading end of a session. `ProcessTrace` then calls `callback` with `context` in `UserContext`.
+///
+/// # Safety
+/// `context` must live until `ProcessTrace` has returned.
+pub unsafe fn listen(session: PCWSTR, context: *mut c_void, callback: unsafe extern "system" fn(*mut EVENT_RECORD)) -> Result<PROCESSTRACE_HANDLE> {
+    let mut name: Vec<u16> = session.as_wide().iter().copied().chain([0]).collect();
+    // An all-zero EVENT_TRACE_LOGFILEW is valid, and `name` outlives OpenTraceW.
+    let mut log: EVENT_TRACE_LOGFILEW = zeroed();
+    log.LoggerName = PWSTR(name.as_mut_ptr());
+    log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    log.Anonymous2.EventRecordCallback = Some(callback);
+    log.Context = context;
+    let consumer = OpenTraceW(&mut log);
+    if consumer.Value == u64::MAX {
+        return Err(Error::from_win32());
+    }
+    Ok(consumer)
+}
+
+/// Stopping the session and closing the consumer makes `ProcessTrace` return.
+pub fn close(session: CONTROLTRACE_HANDLE, consumer: PROCESSTRACE_HANDLE) {
+    // SAFETY: the callers got both handles from StartTraceW and OpenTraceW, and close them once.
+    unsafe {
+        let _ = ControlTraceW(session, PCWSTR::null(), &mut Props::new().base, EVENT_TRACE_CONTROL_STOP);
+        if consumer.Value != u64::MAX {
+            let _ = CloseTrace(consumer);
+        }
+    }
+}
+
+pub fn open_session(name: PCWSTR) -> Result<CONTROLTRACE_HANDLE> {
     let mut handle = CONTROLTRACE_HANDLE::default();
     // SAFETY: Props is laid out as ETW expects and lives through each call.
     unsafe {
         // A session outlives a crashed owner, so an earlier run may have left one.
-        let _ = ControlTraceW(handle, SESSION, &mut Props::new().base, EVENT_TRACE_CONTROL_STOP);
-        StartTraceW(&mut handle, SESSION, &mut Props::new().base).ok()?;
+        let _ = ControlTraceW(handle, name, &mut Props::new().base, EVENT_TRACE_CONTROL_STOP);
+        StartTraceW(&mut handle, name, &mut Props::new().base).ok()?;
     }
     Ok(handle)
 }
 
-fn enable(session: CONTROLTRACE_HANDLE, provider: &GUID, keywords: u64, ids: &[u16]) -> WIN32_ERROR {
+pub fn enable(session: CONTROLTRACE_HANDLE, provider: &GUID, keywords: u64, ids: &[u16]) -> WIN32_ERROR {
     // EVENT_FILTER_EVENT_ID: FilterIn u8 = 1, Reserved u8, Count u16, Events [u16]
     let mut filter: Vec<u16> = vec![1, ids.len() as u16];
     filter.extend_from_slice(ids);
@@ -265,7 +276,7 @@ fn enable(session: CONTROLTRACE_HANDLE, provider: &GUID, keywords: u64, ids: &[u
     }
 }
 
-fn lost_so_far(session: CONTROLTRACE_HANDLE) -> Option<u64> {
+pub fn lost_so_far(session: CONTROLTRACE_HANDLE) -> Option<u64> {
     let mut p = Props::new();
     // SAFETY: as in `open_session`.
     let r = unsafe { ControlTraceW(session, PCWSTR::null(), &mut p.base, EVENT_TRACE_CONTROL_QUERY) };
@@ -485,7 +496,7 @@ fn local_addresses() -> Result<Vec<IpAddr>> {
     }
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 

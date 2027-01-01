@@ -28,7 +28,7 @@ the old product is meant.
 - Keyboard focus is an accent ring or an accent fill, never only a hover tint.
 
 ## Processes
-- `orcawire-service` (LocalSystem): ETW byte counts, WFP filters, history database, named pipe.
+- `orcawire-service` (LocalSystem): ETW byte counts, WFP filters, changes to the PC, history database, named pipe.
 - `orcawire` (the user's rights): GPUI interface and tray icon. It holds no firewall logic. The service starts the
   window itself; `orcawire.exe` from the Start menu or at sign-in only asks for it and ends (`link::hand_over`).
 - The installer adds one `Run` value for all users, `orcawire.exe --tray`: tray icon and alerts, no window, no focus and no
@@ -67,6 +67,27 @@ administrator rights can always win, but not with the ordinary commands, and not
 - **Not covered:** simulated clicks (blocking them would also stop portable remote-control programs), programs with
   administrator rights that change the access list or load a driver, and safe mode. Closing those takes a driver and
   Microsoft's signature for protected services.
+
+## Anti-theft
+- It lists what changed on the PC and blocks, scans and judges nothing. No row is an alert.
+- **What changed** comes from sources that don't miss things quietly: folder notifications for personal folders, and for the
+  rest a reading every 2 to 20 seconds that is compared with the last one (`watch.rs`, `changes.rs`). What can be
+  lost says so with a row of its own.
+- **Who did it** comes from a second ETW session, `OrcaWire-Changes` (`trail.rs`), apart from the one that counts traffic. A
+  program is named only when it alone fits by path, or by value name, type and size, within 6 seconds, and no events
+  were lost around then. Otherwise the row says it isn't known, or that Windows doesn't report it. Never a guess.
+- New program files outside personal folders, and files on USB drives, are found through ETW only. Nothing holds a USB
+  drive open, or it could not be removed safely.
+- Files settle for 3 seconds, so saving a document is one change and temporary files are none. Repeats within 10 minutes
+  are one row, many files of a folder are one, and an area starts at most 200 rows a minute. Kept: 90 days, 20,000
+  file rows and 5,000 of each other area.
+- The service can see every user's folders. Rows about a user's own folders and settings carry that user's SID and are only
+  sent while that user is at the PC. Their folders are opened with their rights, so that a link can't show more.
+- One key or file that can't be read costs only itself and gets a row. What is read at one place is limited to 8 MB, because
+  users can fill their own keys and the firewall runs in the same process.
+- A new reading is saved only after the changes found in it are on their way, so a restart loses none.
+- Values whose names speak of passwords and the like are not read out, and of a command only the program is kept.
+- Off, or with Record history off, nothing is watched, and how things were is forgotten.
 
 ## Firewall switch, modes and profiles
 - The switch and the modes share one outline, because the modes mean nothing while it is off. Off keeps the chosen
@@ -112,13 +133,13 @@ double-click to open OrcaWire.
   alert fills until a click counts, and a signal hops while the network is scanned.
 - What was asked for happens at once; only its mark moves. Figures and words never move, and nothing waits for a
   movement. One that is interrupted goes on from where it is.
-- Only news moves: a click, or a state that changed within the last half second. Ctrl+1 to 5, the start, refreshes,
+- Only news moves: a click, or a state that changed within the last half second. Ctrl+1 to 6, the start, refreshes,
   filters, resizing and what changed in a hidden window show the end state.
 - A rule's line and the switch start when the service confirms, not at the click.
 - The alert's line uses the same clock as the guard that ignores clicks. Whoever changes `front` must notify, or the line
   promises too early.
 - Words on a moving fill are drawn twice, in both inks, and cut at its edge. The fill moves sideways only.
-- Usage, Log, Devices, Settings and an app's page are one `Part`, `body`, so frames of the title bar don't draw them.
+- Usage, Log, Devices, Anti-theft, Settings and an app's page are one `Part`, `body`, so frames of the title bar don't draw them.
   Traffic is not in it, because parts inside a redrawn part are all drawn again.
 
 ## Scale

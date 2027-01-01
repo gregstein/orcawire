@@ -11,11 +11,13 @@ edition.workspace = true
 orcawire-proto = { path = "../proto" }
 postcard = { version = "1", features = ["use-std"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 
 [dependencies.windows]
 version = "0.61"
 features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
@@ -37,7 +39,9 @@ features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_EventLog",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",

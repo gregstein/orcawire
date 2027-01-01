@@ -118,6 +118,21 @@ impl OrcaWire {
         self.save(format!("OrcaWire log {}.csv", &iso(now())[..10]), rows, cx);
     }
 
+    pub fn export_changes(&mut self, cx: &mut Context<Self>) {
+        let mut rows = vec![header(&["First (UTC)", "Last (UTC)", "Times", "Area", "What happened", "Name", "Where", "Before", "After", "Program", "Program file", "While not watching"])];
+        rows.extend(self.theft.shown().map(|c| {
+            let (name, path) = match &c.actor {
+                Actor::Program { name, path } => (name.clone(), path.clone()),
+                _ => (crate::theft::program(c), String::new()),
+            };
+            vec![
+                iso(c.first), iso(c.last), c.count.to_string(), format!("{:?}", c.area), crate::theft::title(c), c.what.clone(), c.place.clone(),
+                c.before.clone().unwrap_or_default(), c.after.clone().unwrap_or_default(), name, path, if c.earlier { "Yes".into() } else { String::new() },
+            ]
+        }));
+        self.save(format!("OrcaWire changes {}.csv", &iso(now())[..10]), rows, cx);
+    }
+
     /// Asks where, then writes away from the interface thread.
     fn save(&mut self, name: String, rows: Vec<Vec<String>>, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.exporting, true) {

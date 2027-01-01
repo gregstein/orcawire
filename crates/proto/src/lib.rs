@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\orcawire.v1";
-pub const PROTOCOL: u16 = 5;
+pub const PROTOCOL: u16 = 6;
 /// Upper bound for one frame, checked before allocating: the peer's length is not trusted.
 pub const MAX_FRAME: usize = 4 << 20;
 
@@ -226,6 +226,96 @@ pub struct Plan {
     pub reset_day: u8,
 }
 
+/// What kind of thing on the PC changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Area {
+    Files,
+    Registry,
+    Services,
+    /// What starts by itself: registry entries, startup folders and scheduled tasks.
+    Startup,
+    /// Sign-ins, and changes to the accounts of this PC.
+    Accounts,
+    Usb,
+    Programs,
+}
+
+impl Area {
+    pub const ALL: [Area; 7] = [Area::Files, Area::Registry, Area::Services, Area::Startup, Area::Accounts, Area::Usb, Area::Programs];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Action {
+    /// A file, value, service, startup entry, account or program that is new, or a device plugged in.
+    Added,
+    Changed,
+    Removed,
+    Renamed,
+    /// Moved to the Recycle Bin.
+    Recycled,
+    Started,
+    Stopped,
+    SignedIn,
+    Unlocked,
+    SignInFailed,
+    /// Something happened here that OrcaWire could not keep up with.
+    Missed,
+}
+
+impl Action {
+    pub const ALL: [Action; 11] = [
+        Action::Added, Action::Changed, Action::Removed, Action::Renamed, Action::Recycled, Action::Started, Action::Stopped,
+        Action::SignedIn, Action::Unlocked, Action::SignInFailed, Action::Missed,
+    ];
+}
+
+/// Who made a change. Never a guess: when more than one program fits, it is `Unknown`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Actor {
+    Program { name: String, path: String },
+    /// Windows named a process that had ended before OrcaWire could ask what it was.
+    Ended,
+    /// Windows can tell for changes of this kind, but did not for this one.
+    Unknown,
+    /// Windows does not report it for changes of this kind.
+    NotReported,
+}
+
+/// Something that changed on the PC. Repeats within a few minutes are one row with a higher `count`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// Higher is newer. A row sent again with the same id replaces the earlier one.
+    pub id: i64,
+    /// Unix seconds.
+    pub first: i64,
+    pub last: i64,
+    pub count: u32,
+    pub area: Area,
+    pub action: Action,
+    /// The name of what changed.
+    pub what: String,
+    /// Where it is: a path, a registry key, an id.
+    pub place: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub actor: Actor,
+    /// It happened while OrcaWire was not watching. `first` is then when it was found.
+    pub earlier: bool,
+    /// `place` is a folder, and the row stands for `count` changes to files in it.
+    pub many: bool,
+}
+
+/// What one program changed, over everything that is kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Changer {
+    pub name: String,
+    pub path: String,
+    /// Unix seconds.
+    pub last: i64,
+    /// Only areas it changed something in.
+    pub counts: Vec<(Area, u64)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToService {
     /// The only message the public pipe answers: start the window, or show the one that runs. `quiet` leaves it hidden.
@@ -260,6 +350,11 @@ pub enum ToService {
     RemoveProfile(ProfileId),
     Trace { request: u32, app: AppId },
     ClearHistory,
+    /// Off stops watching for changes to the PC. What was kept stays.
+    SetTracking(bool),
+    /// Newest first. `by` is the path of a program, and `before` the id of a change, for paging.
+    Changes { request: u32, area: Option<Area>, by: Option<String>, before: Option<i64> },
+    Changers { request: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -268,7 +363,7 @@ pub enum ToUi {
     Opened { pid: u32 },
     /// Bring the window to the front.
     Show,
-    Welcome { protocol: u16, firewall: bool, mode: Mode, recording: bool, apps: Vec<AppInfo> },
+    Welcome { protocol: u16, firewall: bool, mode: Mode, recording: bool, tracking: bool, apps: Vec<AppInfo> },
     Tick(Tick),
     App(AppInfo),
     ModeChanged(Mode),
@@ -296,6 +391,11 @@ pub enum ToUi {
     Plan { plan: Plan, used: u64 },
     HistoryCleared,
     Error(String),
+    TrackingChanged(bool),
+    /// As they happen, at most once a second. Each replaces the row with its id.
+    Changed(Vec<Change>),
+    Changes { request: u32, rows: Vec<Change> },
+    Changers { request: u32, rows: Vec<Changer> },
 }
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {
@@ -340,6 +440,12 @@ mod tests {
         let mut r = &buf[..];
         assert_eq!(read_frame::<ToUi>(&mut r).unwrap(), msg);
         assert_eq!(read_frame::<ToUi>(&mut r).unwrap(), ToUi::PromptClosed(9));
+    }
+
+    #[test]
+    fn numbers_of_areas_and_actions_match_their_order() {
+        assert!(Area::ALL.iter().enumerate().all(|(i, a)| *a as usize == i));
+        assert!(Action::ALL.iter().enumerate().all(|(i, a)| *a as usize == i));
     }
 
     #[test]
