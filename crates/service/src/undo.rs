@@ -540,4 +540,64 @@ mod tests {
         assert!(run(&["/delete", "/tn", &name, "/f"]));
         assert_eq!(seen, [Ok(true), Ok(false), Ok(true), Err(GONE.into())]);
     }
+
+    /// The whole way as the service goes it, on a value, a file and a service it makes and deletes itself.
+    #[test]
+    #[ignore = "needs to run as SYSTEM with somebody signed in, and undotest.exe, which is any service, beside this program"]
+    fn live_undo_as_the_service() {
+        const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        const NAME: &str = "orcawire-undotest";
+        let sid = user().unwrap().sid;
+        let own = format!(r"Software\{NAME}");
+        let file = common_startup().join(format!("{NAME}.txt"));
+        let sc = |args: &[&str]| std::process::Command::new("sc.exe").args(args).output().unwrap().status.success();
+        let exe = std::env::current_exe().unwrap().with_file_name("undotest.exe");
+        assert!(exe.exists() && !file.exists() && Service::open(NAME, SERVICE_QUERY_STATUS).is_err());
+        struct Clean(String, PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN), &HSTRING::from(NAME));
+                    let _ = RegDeleteTreeW(HKEY_USERS, &HSTRING::from(self.0.as_str()));
+                }
+                let _ = std::fs::remove_file(&self.1);
+                for a in ["stop", "delete"] {
+                    let _ = std::process::Command::new("sc.exe").args([a, NAME]).output();
+                }
+            }
+        }
+        let _clean = Clean(format!(r"{sid}\{own}"), file.clone());
+        let mut u = Undo::default();
+        let mut both = |c: Change, owner: Option<&str>, there: &dyn Fn() -> bool| {
+            let mut row = Row { change: c, owner: owner.map(Into::into) };
+            let what = format!("{:?}", row.change.fix());
+            assert!(there(), "{what}: before");
+            assert_eq!(u.run(&row, How::Undo), Ok(Undone { back: true, note: None }), "{what}");
+            assert!(!there(), "{what}: undone");
+            row.change.undone = true;
+            assert_eq!(u.run(&row, How::Back), Ok(Undone::default()), "{what}: back");
+            assert!(there(), "{what}: taken back");
+            println!("{what}: undone and taken back");
+        };
+        set(&open(None, RUN).unwrap(), NAME, &text("cmd.exe /c exit")).unwrap();
+        let c = change(Area::Startup, Action::Added, NAME, &format!(r"HKLM\{RUN}"), None, "cmd.exe (with arguments)");
+        both(c, None, &|| read(&open(None, RUN).unwrap(), NAME).is_some());
+        set(&create(Some(&sid), &own).unwrap(), NAME, &text("a")).unwrap();
+        let c = change(Area::Registry, Action::Added, NAME, &format!(r"HKCU\{own}"), None, "a");
+        both(c.clone(), Some(&sid), &|| read(&open(Some(&sid), &own).unwrap(), NAME).is_some());
+        assert!(Undo::default().run(&Row { change: c, owner: Some("S-1-5-21-1".into()) }, How::Undo).is_err(), "somebody else's");
+        std::fs::write(&file, "test").unwrap();
+        both(change(Area::Startup, Action::Added, NAME, &file.to_string_lossy(), None, ""), None, &|| file.exists());
+
+        let place = format!(r"HKLM\{SERVICES}\{NAME}");
+        let state = || Service::open(NAME, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG).map(|s| (s.config().unwrap().1, s.state().unwrap())).unwrap();
+        assert!(sc(&["create", NAME, "binPath=", &format!("\"{}\"", exe.display()), "start=", "auto"]) && sc(&["start", NAME]));
+        Service::open(NAME, SERVICE_QUERY_STATUS).unwrap().wait(SERVICE_RUNNING).unwrap();
+        both(change(Area::Services, Action::Started, NAME, &place, None, ""), None, &|| state() == (2, SERVICE_RUNNING));
+        both(change(Area::Services, Action::Added, NAME, &place, None, "undotest.exe, starts automatically"), None, &|| state() == (2, SERVICE_RUNNING));
+        run(NAME, false).unwrap();
+        both(change(Area::Services, Action::Stopped, NAME, &place, None, ""), None, &|| state() == (2, SERVICE_STOPPED));
+        let c = change(Area::Services, Action::Changed, NAME, &place, Some("undotest.exe, turned off"), "undotest.exe, starts automatically");
+        both(c, None, &|| state() == (2, SERVICE_STOPPED));
+    }
 }
